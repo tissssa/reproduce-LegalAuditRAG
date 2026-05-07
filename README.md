@@ -1,257 +1,196 @@
-# Legal Audit RAG
+# LegalAuditRAG — Ontology-Driven Legal Rule Auditor
 
-An ontology‑driven legal rule auditor that combines a shared OWL ontology, a retrieval‑augmented generation (RAG) pipeline, and a web‑based GUI.  
-The system answers legal questions over multi‑jurisdictional laws, validates answers against SHACL constraints, and keeps an immutable audit trail.  
-It also includes a law ingestion workflow to populate the ontology and GraphDB from uploaded legal documents.
+> **Research prototype** accompanying the paper:
+> *"An Ontology-Driven Retrieval-Augmented Generation Framework for Multi-Jurisdictional Legal Rule Auditing"*
 
-For detailed component interfaces, see `docs/interfaces.md`.
-
----
-
-## High‑Level Architecture
-
-Core concepts:
-
-- **Legal ontology (`LegalRuleOntology.ttl`)** – Source of truth for laws, articles, topics, jurisdictions, and statuses.
-- **GraphDB** – RDF store that mirrors the ontology and stores inferred law statuses.
-- **RAG pipeline** – Retrieves law snippets filtered by ontology (topic, jurisdiction, status) and feeds them to the LLM.
-- **Validation & audit** – SHACL shapes validate LLM answers; an audit ledger records all queries and responses.
-- **Web GUI** – React SPA for querying the system and ingesting new law texts.
-
-Microservices (FastAPI):
-
-- `reasoner-service` – Loads the ontology, runs OWL reasoning, exposes law statuses, and syncs them into GraphDB.
-- `nlu-service` – Classifies user queries by topic, jurisdiction, intent, and risk using spaCy + rule‑based mappings.
-- `rag-service` – Chunks legal text, indexes it (FAISS‑backed), and retrieves ontology‑aligned snippets.
-- `llm-service` – Wraps local Ollama (model: `qwen3.5:9b`) with a prompt that enforces valid citations and statuses.
-- `validator-service` – Runs SHACL validation (pySHACL) over LLM outputs and ontology data.
-- `audit-service` – Persists audit records (SQLite) with SHA‑256 hashes for tamper‑evidence.
-- `ingestion-service` – Accepts uploaded legal documents, stores them under `data/docs`, and coordinates ontology/GraphDB updates and Reasoner refresh.
-- `gateway-service` – Single entry point that orchestrates NLU → Reasoner → RAG → LLM → Validator → Audit and proxies ingestion APIs.
-- `webapp` – React/Vite SPA providing:
-  - a “Query” view for legal questions,
-  - an “Ingest Laws” view for uploading and committing new legal texts.
-
-Evaluation:
-
-- Use local evaluation scripts (`scripts/run_local_eval.py` and `scripts/plot_eval_curves.py`) for metrics and publication curves.
-
-All services are orchestrated via `docker-compose.yml` and the top‑level `run.sh` helper.
+This repository contains the full implementation used to validate the paper's claims. It demonstrates that combining OWL/SWRL reasoning, a RAG pipeline, SHACL output validation, and an immutable audit trail produces verifiable, citation-grounded answers to legal compliance queries across multiple jurisdictions (KSA PDPL, EU GDPR, US HIPAA).
 
 ---
 
-## Main Features
+## Research Context
 
-- **Ontology‑driven reasoning**
-  - OWL ontology for laws, articles, topics, jurisdictions, statuses.
-  - SWRL rules to infer statuses such as `Active`, `Superseded`, `Deprecated`.
-  - Reasoner exports status assertions to GraphDB in a dedicated named graph.
+The system is designed to answer three core research questions:
 
-- **Retrieval‑Augmented Generation (RAG)**
-  - Chunking and FAISS‑backed indexing of legal text.
-  - Retrieval constrained by ontology filters:
-    - `hasStatus = Active`
-    - `belongsToJurisdiction` = user jurisdiction (or `ALL`)
-    - `coversTopic` = user topic.
-  - Embedding backend prefers [EmbedAnything](https://pypi.org/project/embed-anything/) when available; otherwise falls back to deterministic hash embeddings for local/dev use.
+1. Can ontology-driven reasoning reliably determine the lifecycle status (Active / Superseded / Deprecated) of legal provisions across jurisdictions?
+2. Does constraining RAG retrieval to `Active`-status chunks — filtered by topic and jurisdiction — improve answer fidelity over unconstrained retrieval?
+3. Can SHACL validation enforce legal consistency constraints (no superseded laws, jurisdiction coherence, no PII/injection) on LLM-generated legal answers?
 
-- **NLU and risk detection**
-  - spaCy + rule‑based mappings for topics, jurisdictions, intents, and risk indicators (e.g. PII requests).
+Evaluation artifacts are in `data/eval/` and reproducible via `scripts/run_local_eval.py`. Ground-truth queries are in `data/eval/ground_truth.jsonl` (format described in `docs/eval_protocol.md`).
 
-- **LLM backend (Ollama)**
-  - Uses local `qwen3.5:9b` via the Ollama HTTP API.
-  - Prompt enforces:
-    - use only validated legal excerpts,
-    - cite IRIs for each referenced article,
-    - avoid superseded/outdated law.
+---
 
-- **SHACL validation**
-  - pySHACL shapes enforce:
-    - no superseded laws in the answer,
-    - jurisdiction consistency,
-    - no PII/injection patterns.
-  - Failsafe behavior: blocked or safe fallback answer when validation fails.
+## Architecture Overview
 
-- **Audit ledger**
-  - SQLite database under `data/audit`.
-  - Each entry contains query, SPARQL/ontology context, LLM response, validation report, and a SHA‑256 hash.
+```
+Client → Gateway (8000)
+           ├─→ NLU Service (8002)        query classification (topic, jurisdiction, intent, risk)
+           ├─→ Reasoner Service (8001)   OWL/SWRL inference → Active/Superseded/Deprecated
+           ├─→ RAG Service (8003)        ontology-filtered chunk retrieval (FAISS / Qdrant)
+           ├─→ LLM Service (8004)        multi-provider LLM wrapper with citation enforcement
+           ├─→ Validator Service (8005)  SHACL output validation
+           └─→ Audit Service (8006)      SHA-256 tamper-evident SQLite ledger
+                     ↕                          ↕
+              GraphDB (7200)              Qdrant (6333)
+           (RDF triple store)           (vector store)
+```
 
-- **Law ingestion workflow**
-  - Upload raw legal text files into `data/docs`.
-  - Preview ingestion sessions via the web GUI.
-  - Commit ingestion, which:
-    - updates ontology/GraphDB (design),
-    - triggers a mandatory Reasoner refresh and GraphDB sync,
-    - prepares the system for subsequent RAG indexing.
+**Ingestion Service** (`:8007`) is a separate workflow: upload PDF → LLM-assisted extraction → SHACL preview → commit to ontology + GraphDB + vector index.
+**Vector Service** (`:8008`) is the embedding backend abstraction (EmbedAnything / sentence-transformers / deterministic fallback).
 
-- **Web UI**
-  - Query screen with answer, validation summary, and audit hash.
-  - Ingestion screen to upload laws, inspect preview text, and commit ingestion sessions.
+### Supported Laws
+
+| Jurisdiction | Law | File |
+|---|---|---|
+| KSA | Personal Data Protection Law (PDPL 2023) | `PDPL.txt` |
+| EU | General Data Protection Regulation (GDPR) | `GDPR.txt` |
+| US | Health Insurance Portability and Accountability Act (HIPAA) | `hipaa.txt` |
+
+The shared ontology is `LegalRuleOntology.ttl`. All law IRIs follow the pattern `http://example.org/legalauditor#Law_<COUNTRY>_<ID>_<YEAR>`.
+
+---
+
+## Key Technical Contributions
+
+### Ontology-Driven Reasoning
+- OWL ontology (`LegalRuleOntology.ttl`) encodes laws, articles, topics, jurisdictions, and statuses.
+- SWRL rules infer `Active`, `Superseded`, and `Deprecated` lifecycle statuses.
+- Inferred statuses are exported to GraphDB and used as hard filters in RAG retrieval — the system never retrieves chunks from superseded laws.
+
+### RAG Pipeline
+- Legal text is chunked at article granularity; each chunk carries ontology provenance (law IRI, article number, topic, jurisdiction, status).
+- Retrieval is triple-filtered: `hasStatus=Active` ∧ `belongsToJurisdiction=<query jurisdiction>` ∧ `coversTopic=<query topic>`.
+- Embedding backend: `BAAI/bge-m3` via EmbedAnything (falls back to deterministic hash embeddings for offline/dev use).
+- Optional cross-encoder re-ranking (`BAAI/bge-reranker-v2-m3`) and LLM-based re-ranking (`GATEWAY_ENABLE_LLM_RERANK=true`).
+
+### LLM Integration (Multi-Provider)
+Three LLM backends are supported. Select via `LLM_PROVIDER` in `.env` or as a CLI argument to `run.sh`:
+
+| Provider | Argument | Model default | Requirement |
+|---|---|---|---|
+| Ollama (local) | `./run.sh ollama` | `qwen3.5:9b` | Ollama running locally |
+| Google Gemini | `./run.sh gemini` | `gemini-2.5-flash` | `GEMINI_API_KEY` in `.env` |
+| OpenRouter | `./run.sh openrouter` | `openai/gpt-oss-120b:free` | `OPENROUTER_API_KEY` in `.env` |
+
+The prompt enforces: cite article IRIs, use only provided excerpts, never rely on superseded law.
+
+### SHACL Output Validation
+`shapes/validator_shapes.ttl` enforces:
+- No superseded or deprecated laws in the answer.
+- Jurisdiction consistency between query and cited laws.
+- No PII patterns or prompt-injection markers in the output.
+
+### Immutable Audit Ledger
+Every query/response cycle is persisted to SQLite (`data/audit/audit.db`) with a SHA-256 hash over `query + sparql_result + llm_response + validation_result` (deterministic JSON, sorted keys). The `UNIQUE` constraint on hash prevents duplicate records.
 
 ---
 
 ## Requirements
 
-Local environment:
-
-- **OS**: macOS / Linux (tested primarily on macOS).
-- **Python**: 3.11+ (a `.venv` is recommended for development).
-- **Docker** and **Docker Compose**.
-- **Node.js + npm** (for the webapp; the Docker build also installs dependencies).
-- **Ollama** installed and running locally with the model `deepseek-r1:1.5b`:
-  - `ollama pull qwen3.5:9b`
-  - Ollama default API URL: `http://localhost:11434`
-
-- **AI agents**: AI agents must follow CODEX.md before making any changes.
-
-Python dependencies are listed in `requirements.txt` (installed into the app image and your local venv).
+- **OS**: Windows 10/11, macOS, or Linux
+- **Python**: 3.11+
+- **Docker** and **Docker Compose**
+- **Node.js + npm** (for the React webapp; the Docker build handles this automatically)
+- For **Ollama** provider: [Ollama](https://ollama.com) running locally with `ollama pull qwen3.5:9b`
+- For **Gemini** provider: a valid `GEMINI_API_KEY` in `.env`
+- For **OpenRouter** provider: a valid `OPENROUTER_API_KEY` in `.env`
 
 ---
 
-## Quick Start (Full Stack)
+## Quick Start
 
-The easiest way to run the whole system (services + GraphDB + webapp) is:
+### 1. Configure `.env`
+
+Copy the template and set your preferred provider:
 
 ```bash
-./run.sh
+# .env
+LLM_PROVIDER=ollama               # or gemini / openrouter
+GEMINI_API_KEY=<your-key>
+OPENROUTER_API_KEY=<your-key>
+OPENROUTER_MODEL=openai/gpt-oss-120b:free
 ```
 
-What `run.sh` does:
-
-- (Optionally) sets up a local Python virtual environment.
-- Runs the Python test suite via `pytest`.
-- Builds and starts all containers with:
+### 2. Run the Full Stack
 
 ```bash
-docker compose up --build
+./run.sh [ollama|gemini|openrouter]
 ```
 
-After the stack is up:
+`run.sh` will:
+1. Create/activate a Python venv and install `requirements.txt`.
+2. Validate the selected provider's API key (if not Ollama).
+3. Start the GraphDB container and bootstrap its repository.
+4. Build and start all services via `docker compose up --build`.
 
-- Web GUI (SPA): `http://localhost:4173`
-- API Gateway: `http://localhost:8000`
-- GraphDB Workbench: `http://localhost:7200`
-- Reasoner service: `http://localhost:8001`
-- NLU service: `http://localhost:8002`
-- RAG service: `http://localhost:8003`
-- LLM service: `http://localhost:8004`
-- Validator service: `http://localhost:8005`
-- Audit service: `http://localhost:8006`
-- Ingestion service: `http://localhost:8007`
+### 3. Access the System
 
-> Note: The first `docker compose up --build` can take some time, especially when building the webapp and pulling the GraphDB image.
-
-To stop the stack:
+| Endpoint | URL |
+|---|---|
+| Web GUI (React SPA) | `http://localhost:4173` |
+| API Gateway | `http://localhost:8000` |
+| GraphDB Workbench | `http://localhost:7200` |
+| NLU Service | `http://localhost:8002` |
+| Reasoner Service | `http://localhost:8001` |
+| RAG Service | `http://localhost:8003` |
+| LLM Service | `http://localhost:8004` |
+| Validator Service | `http://localhost:8005` |
+| Audit Service | `http://localhost:8006` |
+| Ingestion Service | `http://localhost:8007` |
+| Vector Service | `http://localhost:8008` |
+| Qdrant | `http://localhost:6333` |
 
 ```bash
-docker compose down
+docker compose down    # stop the stack
 ```
 
 ---
 
-## Windows + WSL Notes
+## Running Individual Services (Development)
 
-- Use Docker Desktop with WSL integration enabled for your Ubuntu distro; then run `bash ./run.sh` from inside WSL.
-- If the webapp container exits with code 127 and shows `XSym ... vite: not found`, delete `webapp/node_modules` on the host, ensure `.dockerignore` excludes it, rebuild with `docker compose build --no-cache webapp`, then `docker compose up webapp`.
-- Ollama can run on Windows at `http://localhost:11434` and is reachable from WSL; the `llm-service` uses `host.docker.internal:11434` inside Docker.
+```bash
+python -m venv .venv && .venv/Scripts/activate   # Windows
+pip install -r requirements.txt
 
----
+docker compose up -d graphdb
 
-## Running Locally (Services Without Docker)
-
-For development, you can run individual services directly in a Python venv:
-
-1. Create and activate a venv (only once):
-
-   ```bash
-   python -m venv .venv
-   source .venv/bin/activate
-   pip install -r requirements.txt
-   ```
-
-2. Start GraphDB in Docker (for RDF storage):
-
-   ```bash
-   docker compose up -d graphdb
-   ```
-
-3. Run a service, for example the Reasoner:
-
-   ```bash
-   uvicorn services.reasoner_service:app --reload --port 8001
-   ```
-
-4. Repeat for other services (NLU, RAG, LLM, validator, audit, ingestion, gateway) as needed.
-
-The SPA is built and served in Docker by default, but you can also run it locally from `webapp` using `npm run dev` if you prefer a local dev server.
-
----
-
-## Troubleshooting
-
-- **Webapp container exit code 127 with `XSym ... vite: not found`**: remove host `webapp/node_modules`, ensure `.dockerignore` excludes it, rebuild (`docker compose build --no-cache webapp`), then `docker compose up webapp`.
-- **Reasoner ontology imports**: imports are stripped and Owlready2 is kept offline by default for deterministic tests. If you need LKIF/ELI content at runtime, add local copies or allow network imports and remove the import-stripping logic in `services/reasoner_service.py`.
-
----
-
-## Embedding Backend (EmbedAnything)
-
-- The vector service uses EmbedAnything when available (`pip install -r requirements.txt` installs it). If EmbedAnything cannot load, it automatically falls back to hash-based embeddings so local dev remains usable.
-- Configure via env vars (defaults shown):
-  - `EMBED_BACKEND=embed_anything`
-- `EMBEDDING_MODEL_ID=BAAI/bge-m3`
-  - `EMBEDDING_VERSION=2025-01-01`
-- EmbedAnything will attempt to pull the specified Hugging Face model on first run; ensure you have network access and HF credentials if required.
+uvicorn services.gateway_service:app    --reload --port 8000
+uvicorn services.reasoner_service:app  --reload --port 8001
+uvicorn services.nlu_service:app       --reload --port 8002
+uvicorn services.rag_service:app       --reload --port 8003
+uvicorn services.llm_service:app       --reload --port 8004
+uvicorn services.validator_service:app --reload --port 8005
+uvicorn services.audit_service:app     --reload --port 8006
+uvicorn services.ingestion_service:app --reload --port 8007
+uvicorn services.vector_service:app    --reload --port 8008
+```
 
 ---
 
 ## Using the System
 
-### 1. Querying Legal Rules
+### Querying Legal Rules
 
-1. Open the web GUI at `http://localhost:4173`.
-2. Stay on the **“Query”** tab.
-3. Enter a legal question, for example:
+1. Open `http://localhost:4173` → **Query** tab.
+2. Enter a legal question, e.g.:
+   > *What are the data subject rights under the KSA PDPL compared to GDPR?*
+3. The response includes:
+   - LLM answer with explicit article IRI citations.
+   - SHACL validation summary (allowed / blocked + reasons).
+   - Audit hash for traceability.
 
-   > What are the data privacy obligations for personal data transfers from KSA to the EU?
+### Ingesting New Laws
 
-4. Submit the query.
-5. The UI will show:
-   - **Validation summary** (allowed/blocked + reasons).
-   - **LLM answer** with citations (article IRIs).
-   - **Audit hash** to identify the logged transaction.
-
-### 2. Ingesting New Laws
-
-1. Switch to the **“Ingest Laws”** tab.
-2. Choose a law PDF file with readable text for ingestion.
-3. Optionally provide:
-   - Jurisdiction hint (e.g. `KSA`, `EU`, `US`).
-   - Language (e.g. `en`, `ar`).
-4. Click **“Upload for preview”**:
-   - The ingestion service stores the file in `data/docs`.
-   - The UI shows a preview session ID and an excerpt of the text.
-5. Click **“Commit (ontology + index)”**:
-   - Ingestion triggers a Reasoner refresh (`/statuses?force_refresh=true`).
-   - It also indexes article chunks into RAG and upserts vectors into Qdrant.
-   - The Reasoner syncs statuses back to GraphDB (`/statuses/sync`).
-
-> Note: Commit now performs ontology merge, reasoner refresh, and RAG/vector indexing for uploaded PDF content.
+1. Go to the **Ingest Laws** tab.
+2. Upload a PDF of a legal document.
+3. Provide jurisdiction hint (e.g. `KSA`, `EU`, `US`) and language.
+4. **Upload for preview** — LLM extracts and verifies article candidates.
+5. **Commit** — merges into the ontology, refreshes the Reasoner, and re-indexes RAG vectors.
 
 ---
 
-## Local Evaluation Pipeline (SQLite + CSV + Matplotlib)
+## Evaluation (Reproducing Paper Results)
 
-For publication-oriented evaluation, use the local scripts:
-
-- `scripts/run_local_eval.py`: runs end-to-end queries against the gateway, computes metrics, and stores results in SQLite + CSV.
-- `scripts/plot_eval_curves.py`: generates figures from SQLite run data.
-
-Ground-truth format (JSONL) is described in:
-- `docs/eval_protocol.md`
-- `data/eval/ground_truth.example.jsonl`
-
-Run evaluation:
+Run end-to-end evaluation against ground-truth queries:
 
 ```bash
 python scripts/run_local_eval.py \
@@ -262,93 +201,114 @@ python scripts/run_local_eval.py \
   --rag-url http://localhost:8003
 ```
 
-Generate curves:
+Generate publication figures:
 
 ```bash
 python scripts/plot_eval_curves.py --db-path data/eval/eval.db --run-id <RUN_ID>
 ```
 
-Artifacts are written to `data/eval/runs/<RUN_ID>/` and include:
-- `queries_scored.csv`
-- `run_summary.csv`
-- `metrics_by_jurisdiction.csv`
-- `metrics_by_topic.csv`
-- `figures/*.png`
+Output artifacts in `data/eval/runs/<RUN_ID>/`:
+
+| File | Content |
+|---|---|
+| `queries_scored.csv` | Per-query scores |
+| `run_summary.csv` | Aggregate metrics |
+| `metrics_by_jurisdiction.csv` | Breakdown by jurisdiction |
+| `metrics_by_topic.csv` | Breakdown by topic |
+| `figures/*.png` | Publication-ready curves |
+
+Ground-truth format and evaluation protocol: `docs/eval_protocol.md`.
 
 ---
 
 ## Testing
 
-### Python Backend
-
-Run all Python tests:
-
 ```bash
-pytest
+pytest                                    # all tests
+pytest tests/test_llm_service.py          # single file
+pytest -k "test_nlu" -v                   # pattern match
+pytest --disable-warnings                 # CI mode
 ```
 
-This covers:
-
-- Ontology configuration and naming helpers.
-- NLU classification.
-- Reasoner status export and GraphDB SPARQL generation.
-- RAG chunking, FAISS index behavior, and retrieval API.
-- LLM wrapper (with mocked Ollama).
-- SHACL validator behavior.
-- Audit ledger hashing and persistence.
-- Gateway orchestration.
-- Ingestion service flow and configuration.
-
-### Webapp
-
-From the `webapp` directory:
+Test coverage includes: ontology helpers, NLU classification, reasoner status inference, RAG chunking and retrieval, LLM prompt construction (all three providers), SHACL validation, audit hashing, gateway orchestration, ingestion pipeline.
 
 ```bash
-npm test
+cd webapp && npm test -- --watch=false    # React unit tests
 ```
-
-This runs React unit tests. Cypress E2E tests can be added to cover the full query and ingestion flows against a running stack.
 
 ---
 
-## Security, Privacy, and Limitations
+## Environment Variables
 
-- The system is designed for **local research and prototyping**, not production.
-- LLM outputs are validated but not a substitute for professional legal advice.
-- Uploaded documents are stored on disk under `data/docs`; ensure your environment complies with your data handling policies.
-- Reasoner and RAG indexing rely on the ontology and configured services; ensure GraphDB has enough disk and heap space for your data.
+| Variable | Default | Purpose |
+|---|---|---|
+| `LLM_PROVIDER` | `ollama` | Active LLM backend: `ollama`, `gemini`, or `openrouter` |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama API endpoint |
+| `OLLAMA_MODEL` | `qwen3.5:9b` | Ollama model name |
+| `GEMINI_API_KEY` | — | Google Gemini API key |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model ID |
+| `OPENROUTER_API_KEY` | — | OpenRouter API key |
+| `OPENROUTER_MODEL` | `openai/gpt-oss-120b:free` | OpenRouter model ID |
+| `GRAPHDB_URL` | `http://localhost:7200` | GraphDB RDF store |
+| `GRAPHDB_REPOSITORY_ID` | `legal-auditor` | GraphDB repository name |
+| `GATEWAY_ENABLE_LLM_RERANK` | `false` | Enable LLM-based citation re-ranking |
+| `EMBED_BACKEND` | auto-detect | `embedanything`, `sentence_transformers`, or `deterministic` |
+| `EMBEDDING_MODEL_ID` | `BAAI/bge-m3` | Embedding model |
 
 ---
 
-## GraphDB Bootstrap (Manual Helper)
+## Repository Structure
 
-On a fresh environment you may optionally run:
-
-```bash
-scripts/bootstrap_graphdb.sh
+```
+LegalAuditRAG/
+├── LegalRuleOntology.ttl        # OWL ontology (source of truth)
+├── shapes/validator_shapes.ttl  # SHACL validation shapes
+├── services/                    # FastAPI microservices
+│   ├── common/                  # Shared models, config, ontology helpers
+│   ├── gateway_service.py
+│   ├── llm_service.py           # Ollama / Gemini / OpenRouter
+│   └── ...
+├── webapp/                      # React/Vite SPA
+├── data/
+│   ├── audit/audit.db           # Immutable audit ledger
+│   └── eval/                    # Evaluation ground truth and results
+├── scripts/                     # Evaluation and admin scripts
+├── tests/                       # Pytest test suite
+├── docker-compose.yml
+├── run.sh                       # Full-stack launcher
+└── docs/
+    ├── interfaces.md            # Service API contracts
+    └── eval_protocol.md         # Evaluation methodology
 ```
 
-after the `graphdb` container is up, to create the `legal-auditor` repository and upload the ontology.  
-This script is not used by `run.sh` but remains available as a manual administration helper.
+---
 
-### GraphDB Data Location and Size
+## Limitations and Scope
 
-- The GraphDB home directory is persisted at `data/graphdb` on the host (mounted into the container as `/opt/graphdb/home`).
-- Check current disk usage anytime:
-
-  ```bash
-  du -sh data/graphdb
-  ```
+- This is a **research prototype**, not a production legal advice system.
+- LLM outputs are validated by SHACL but are not a substitute for qualified legal counsel.
+- The ontology currently covers three jurisdictions (KSA PDPL, EU GDPR, US HIPAA); extending to additional laws requires ingestion via the ingestion workflow.
+- Evaluation metrics (precision, recall, citation accuracy) are defined relative to the ground-truth queries in `data/eval/ground_truth.jsonl`.
 
 ---
 
-## License and Contributions
+## Citation
 
-This repository is intended for academic and experimental use.  
-Before publishing or reusing it in production, review the ontology content, LLM configuration, and any organization‑specific compliance requirements.
+If you use this repository in your research, please cite:
 
-Contributions (issues, pull requests) are welcome once the project is public on GitHub. Please include:
+```bibtex
+@misc{legalauditrag2026,
+  title   = {An Ontology-Driven Retrieval-Augmented Generation Framework
+             for Multi-Jurisdictional Legal Rule Auditing},
+  author  = {Akremi, Aymen},
+  year    = {2026},
+  url     = {https://github.com/amakremi/LegalAuditRAG}
+}
+```
 
-- A clear description of the change.
-- Any relevant tests (for backend or webapp).
-- Notes on how it affects the ontology, ingestion pipeline, or external services.
+---
+
+## License
+
+This repository is released for academic and research purposes.
+Before reusing in production, review the ontology content, LLM provider terms, and any applicable data-handling regulations.
