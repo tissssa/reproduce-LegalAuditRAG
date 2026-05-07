@@ -1,0 +1,16 @@
+{
+  "description": "Wrapper for SPARQL JSON result sets.",
+  "properties": {
+    "results": {
+      "additionalProperties": true,
+      "description": "Raw SPARQL JSON result as returned by the RDF store (W3C SPARQL 1.1 protocol).",
+      "title": "Results",
+      "type": "object"
+    }
+  },
+  "required": [
+    "results"
+  ],
+  "title": "SPARQLResult",
+  "type": "object"
+}

@@ -1,0 +1,31 @@
+{
+  "description": "Output of the SHACL validator.",
+  "properties": {
+    "allowed": {
+      "description": "Whether the response is allowed to be returned to the user.",
+      "title": "Allowed",
+      "type": "boolean"
+    },
+    "reasons": {
+      "description": "Human-readable explanations for the decision.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Reasons",
+      "type": "array"
+    },
+    "violated_rules": {
+      "description": "Identifiers for any violated SHACL shapes or policies.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Violated Rules",
+      "type": "array"
+    }
+  },
+  "required": [
+    "allowed"
+  ],
+  "title": "ValidationResult",
+  "type": "object"
+}

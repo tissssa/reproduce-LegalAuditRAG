@@ -1,0 +1,14 @@
+version: "3.8"
+
+services:
+  graphdb:
+    image: ontotext/graphdb:10.8.0
+    container_name: legal-auditor-graphdb
+    ports:
+      - "7200:7200"
+    environment:
+      - GDB_HEAP_SIZE=2G
+    volumes:
+      - ../../data/graphdb:/opt/graphdb/home
+    restart: unless-stopped
+

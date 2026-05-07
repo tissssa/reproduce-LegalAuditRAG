@@ -1,0 +1,1602 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+import tempfile
+import uuid
+from io import BytesIO
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import httpx
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+from services.common.ingestion_config import get_ingestion_config
+from services.common.ingestion_extraction import (
+    ExtractedArticle,
+    ExtractedLaw,
+    detect_amendment_superseded_iris,
+    detect_topics,
+    extract_laws_and_articles,
+)
+from services.common.ingestion_graphdb import push_law_graph_to_graphdb
+from services.common.ingestion_rdf import (
+    add_supersession_triple,
+    build_law_graph,
+    get_superseded_iris,
+    merge_law_graph_into_ontology,
+)
+from services.common.chunking import build_hierarchical_article_chunks
+from services.common.ontology_config import law_iri
+from services.common.ontology_indexer import (
+    ArticleChunk,
+    build_rag_index_payload,
+    build_vector_upsert_payloads,
+    extract_article_chunks_from_ontology,
+)
+
+logger = logging.getLogger(__name__)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DOCS_DIR = PROJECT_ROOT / "data" / "docs"
+DOCS_INDEX_DIR = PROJECT_ROOT / "data" / "docs_index"
+DOCS_INDEX_PATH = DOCS_INDEX_DIR / "index.json"
+
+DOCS_DIR.mkdir(parents=True, exist_ok=True)
+DOCS_INDEX_DIR.mkdir(parents=True, exist_ok=True)
+PDF_EXTRACTION_BACKEND = os.getenv("PDF_EXTRACTION_BACKEND", "pypdf").strip().lower()
+REQUIRE_PDF_UPLOAD = (
+    os.getenv("INGESTION_REQUIRE_PDF_UPLOAD", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
+
+
+def _load_docs_index() -> Dict[str, Any]:
+    if not DOCS_INDEX_PATH.exists():
+        return {}
+    try:
+        with DOCS_INDEX_PATH.open("r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_docs_index(index: Dict[str, Any]) -> None:
+    with DOCS_INDEX_PATH.open("w", encoding="utf-8") as f:
+        json.dump(index, f, indent=2, sort_keys=True)
+
+
+def _decode_file_bytes(raw_bytes: bytes) -> str:
+    """
+    Decode uploaded bytes as text using a permissive fallback strategy.
+    """
+
+    if not raw_bytes:
+        return ""
+    return raw_bytes.decode("utf-8", errors="replace").replace("\x00", "")
+
+
+def _is_pdf_candidate(file: UploadFile, raw_bytes: bytes) -> bool:
+    """
+    Accept PDFs by MIME type, filename extension, or magic bytes.
+    """
+
+    filename = (file.filename or "").lower()
+    content_type = (file.content_type or "").lower()
+    if content_type == "application/pdf":
+        return True
+    if filename.endswith(".pdf"):
+        return True
+    if raw_bytes[:8].lstrip().startswith(b"%PDF-"):
+        return True
+    return False
+
+
+def _extract_pdf_text_with_docling(raw_bytes: bytes, filename: str) -> str:
+    """
+    Extract text from a PDF with Docling and return markdown/text content.
+    """
+
+    try:
+        from docling.document_converter import DocumentConverter
+    except Exception as exc:
+        raise RuntimeError(
+            "PDF extraction requires Docling (pip install docling) for local run."
+        ) from exc
+
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename or "uploaded.pdf").strip("_")
+    safe_name = safe_name or "uploaded.pdf"
+
+    converter = DocumentConverter()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        source_path = Path(tmp_dir) / safe_name
+        source_path.write_bytes(raw_bytes)
+        result = converter.convert(str(source_path))
+
+    document = getattr(result, "document", None)
+    if document is None:
+        raise RuntimeError("Docling did not return a parsed document.")
+
+    if hasattr(document, "export_to_markdown"):
+        parsed = getattr(document, "export_to_markdown")()
+        if parsed:
+            return str(parsed).strip()
+    if hasattr(document, "export_to_text"):
+        parsed = getattr(document, "export_to_text")()
+        if parsed:
+            return str(parsed).strip()
+    if hasattr(document, "text"):
+        parsed = str(getattr(document, "text") or "").strip()
+        if parsed:
+            return parsed
+
+    raise RuntimeError("Docling parsed document without readable text content.")
+
+
+def _extract_pdf_text_with_pypdf(raw_bytes: bytes) -> str:
+    """
+    Extract text from text-based PDFs without network/model dependencies.
+    """
+
+    try:
+        from pypdf import PdfReader
+    except Exception as exc:
+        raise RuntimeError("PDF extraction requires pypdf (pip install pypdf).") from exc
+
+    reader = PdfReader(BytesIO(raw_bytes))
+    pages: list[str] = []
+    for page in reader.pages:
+        text = page.extract_text() or ""
+        if text.strip():
+            pages.append(text.strip())
+
+    parsed = "\n\n".join(pages).strip()
+    if not parsed:
+        raise RuntimeError("pypdf did not find readable text in this PDF.")
+    return parsed
+
+
+def _extract_pdf_text(raw_bytes: bytes, filename: str) -> str:
+    """
+    Parse PDF bytes via a local text extractor first.
+
+    Docling can require model files from Hugging Face. For legal PDFs that
+    already contain text, pypdf is faster and works offline.
+    """
+
+    errors: list[str] = []
+    extractors = (
+        ("docling", lambda: _extract_pdf_text_with_docling(raw_bytes, filename)),
+        ("pypdf", lambda: _extract_pdf_text_with_pypdf(raw_bytes)),
+    )
+    if PDF_EXTRACTION_BACKEND != "docling":
+        extractors = (
+            ("pypdf", lambda: _extract_pdf_text_with_pypdf(raw_bytes)),
+            ("docling", lambda: _extract_pdf_text_with_docling(raw_bytes, filename)),
+        )
+
+    for name, extractor in extractors:
+        try:
+            return extractor()
+        except Exception as exc:
+            logger.warning("PDF extraction with %s failed: %s", name, exc)
+            errors.append(f"{name}: {exc}")
+
+    raise RuntimeError("; ".join(errors))
+
+
+_INVALID_ARTICLE_NUMBER_RE = re.compile(
+    r"^(?:shall|apply|applies|general|title|part|subtitle|section|article|the|and|or)$",
+    re.IGNORECASE,
+)
+_VALID_ARTICLE_NUMBER_RE = re.compile(
+    r"^(?:\d+[A-Za-z]?(?:[.\-]\d+[A-Za-z]?)*(?:\([a-z]\))?|[IVXLCDM]+)$",
+    re.IGNORECASE,
+)
+
+
+def _has_text_content(article: ExtractedArticle) -> bool:
+    return bool((article.text or "").strip())
+
+
+def _normalise_for_span_match(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def _source_contains_span(source_context: str, span: str) -> bool:
+    wanted = _normalise_for_span_match(span)
+    if not wanted:
+        return False
+    return wanted in _normalise_for_span_match(source_context)
+
+
+def _article_context_window(
+    source_text: str,
+    article: ExtractedArticle,
+    window_chars: int = 1200,
+) -> str:
+    """
+    Return raw text windows around matching article/section headings.
+
+    Multiple snippets are included because PDFs often contain the same section
+    number in a table of contents and later in the body.
+    """
+
+    number = re.escape((article.article_number or "").strip())
+    if not number:
+        return source_text[: window_chars * 2]
+
+    patterns = [
+        rf"\b(?:section|sec\.?|article|art\.?)\s+{number}\b",
+        rf"\bSEC\.\s*{number}\b",
+        rf"§\s*{number}\b",
+    ]
+    matches: list[re.Match[str]] = []
+    for pattern in patterns:
+        matches.extend(re.finditer(pattern, source_text, re.IGNORECASE))
+
+    if not matches:
+        title = (article.title or "").strip()
+        if title:
+            pos = source_text.lower().find(title.lower()[:80])
+            if pos >= 0:
+                start = max(0, pos - window_chars)
+                end = min(len(source_text), pos + window_chars)
+                return source_text[start:end]
+        return source_text[: window_chars * 2]
+
+    snippets: list[str] = []
+    seen: set[tuple[int, int]] = set()
+    for match in sorted(matches, key=lambda item: item.start())[:2]:
+        start = max(0, match.start() - window_chars)
+        end = min(len(source_text), match.end() + window_chars)
+        key = (start, end)
+        if key in seen:
+            continue
+        seen.add(key)
+        snippets.append(f"--- context around offset {match.start()} ---\n{source_text[start:end]}")
+    return "\n\n".join(snippets)
+
+
+def _repair_empty_article_with_llm(
+    *,
+    law: ExtractedLaw,
+    article: ExtractedArticle,
+    index: int,
+    source_text: str,
+    previous_article_number: str | None,
+    next_article_number: str | None,
+) -> ExtractedArticle | None:
+    cfg = get_ingestion_config()
+    raw_context = _article_context_window(source_text, article)
+    payload = {
+        "index": index,
+        "law_title": law.title,
+        "country_code": law.country_code,
+        "law_id": law.law_id,
+        "article_number": article.article_number,
+        "title": article.title,
+        "issue": "missing textContent",
+        "raw_context": raw_context,
+        "previous_article_number": previous_article_number,
+        "next_article_number": next_article_number,
+    }
+
+    try:
+        resp = httpx.post(
+            f"{cfg.llm_url.rstrip('/')}/ingestion/repair",
+            json=payload,
+            timeout=float(os.getenv("INGESTION_LLM_REPAIR_TIMEOUT_SECONDS", "75")),
+        )
+    except Exception as exc:
+        if _llm_ingestion_fail_closed():
+            raise HTTPException(
+                status_code=502,
+                detail=f"LLM ingestion repair failed for article {article.article_number}: {exc}",
+            ) from exc
+        logger.warning("LLM ingestion repair failed open for article %s: %s", article.article_number, exc)
+        return None
+
+    if resp.status_code != 200:
+        if _llm_ingestion_fail_closed():
+            raise HTTPException(
+                status_code=502,
+                detail=f"LLM ingestion repair service error for article {article.article_number}: {resp.text}",
+            )
+        logger.warning("LLM ingestion repair failed open with status %s", resp.status_code)
+        return None
+
+    data = resp.json()
+    action = data.get("action")
+    if action == "valid_empty_heading":
+        return None
+    if action != "repairable":
+        logger.warning(
+            "Dropping empty article %s after LLM repair action %s: %s",
+            article.article_number,
+            action,
+            data.get("reason") or "",
+        )
+        return None
+
+    repaired_text = str(data.get("text") or "").strip()
+    if not _source_contains_span(raw_context, repaired_text):
+        logger.warning(
+            "Dropping empty article %s because LLM repair text was not an exact source span: %s",
+            article.article_number,
+            data.get("reason") or "",
+        )
+        return None
+
+    repaired_number = str(data.get("article_number") or article.article_number).strip()
+    if repaired_number != article.article_number:
+        logger.warning(
+            "Dropping empty article %s because LLM repair changed article number to %s: %s",
+            article.article_number,
+            repaired_number,
+            data.get("reason") or "",
+        )
+        return None
+
+    repaired_title = str(data.get("title") or article.title).strip()
+    return ExtractedArticle(
+        country_code=article.country_code,
+        law_id=article.law_id,
+        article_number=repaired_number,
+        title=repaired_title,
+        text=repaired_text,
+        topics=article.topics or detect_topics(f"{repaired_title}\n{repaired_text}"),
+    )
+
+
+def _drop_empty_articles(laws: List[ExtractedLaw]) -> List[ExtractedLaw]:
+    """
+    Remove heading-only article candidates before ontology validation.
+
+    PDF extraction can expose table-of-contents or amendment headings as
+    sections with no body. Those are not valid ontology Article instances, but
+    they should not block committing the real sections that do have text.
+    """
+
+    cleaned: List[ExtractedLaw] = []
+    dropped = 0
+    for law in laws:
+        articles = [article for article in law.articles if _has_text_content(article)]
+        dropped += len(law.articles) - len(articles)
+        if articles:
+            cleaned.append(
+                ExtractedLaw(
+                    country_code=law.country_code,
+                    law_id=law.law_id,
+                    title=law.title,
+                    articles=articles,
+                    effective_date=law.effective_date,
+                    expiry_date=law.expiry_date,
+                )
+            )
+
+    if dropped:
+        logger.warning("Dropped %d heading-only extracted articles before ingestion validation.", dropped)
+    return cleaned
+
+
+def _repair_or_drop_empty_articles_with_llm(
+    laws: List[ExtractedLaw],
+    source_text: str,
+) -> List[ExtractedLaw]:
+    cleaned: List[ExtractedLaw] = []
+    dropped = 0
+    repaired = 0
+    global_index = 0
+
+    for law in laws:
+        articles: list[ExtractedArticle] = []
+        original_articles = list(law.articles)
+        for idx, article in enumerate(original_articles):
+            if _has_text_content(article):
+                articles.append(article)
+                global_index += 1
+                continue
+
+            previous_number = original_articles[idx - 1].article_number if idx > 0 else None
+            next_number = (
+                original_articles[idx + 1].article_number
+                if idx + 1 < len(original_articles)
+                else None
+            )
+            repaired_article = _repair_empty_article_with_llm(
+                law=law,
+                article=article,
+                index=global_index,
+                source_text=source_text,
+                previous_article_number=previous_number,
+                next_article_number=next_number,
+            )
+            global_index += 1
+            if repaired_article is None:
+                dropped += 1
+                continue
+            repaired += 1
+            articles.append(repaired_article)
+
+        if articles:
+            cleaned.append(
+                ExtractedLaw(
+                    country_code=law.country_code,
+                    law_id=law.law_id,
+                    title=law.title,
+                    articles=articles,
+                    effective_date=law.effective_date,
+                    expiry_date=law.expiry_date,
+                )
+            )
+
+    if repaired or dropped:
+        logger.warning(
+            "LLM repaired %d empty extracted articles and confirmed %d as heading-only.",
+            repaired,
+            dropped,
+        )
+    return cleaned
+
+
+def _prepare_extracted_laws_for_ingestion(
+    laws: List[ExtractedLaw],
+    source_text: str,
+) -> List[ExtractedLaw]:
+    if _llm_ingestion_repair_enabled():
+        cleaned = _repair_or_drop_empty_articles_with_llm(laws, source_text)
+    else:
+        cleaned = _drop_empty_articles(laws)
+    if laws and not cleaned:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": "No extractable article text was found after removing heading-only sections.",
+                "issues": ["All extracted article candidates were missing textContent."],
+            },
+        )
+    _verify_extracted_laws_for_ingestion(cleaned, source_text)
+    return cleaned
+
+
+def _basic_article_extraction_issues(laws: List[ExtractedLaw]) -> List[str]:
+    issues: List[str] = []
+    for law in laws:
+        if not law.country_code or not law.law_id:
+            issues.append(f"{law.title or 'law'} is missing country_code or law_id.")
+        for article in law.articles:
+            label = f"{law.law_id} article {article.article_number or '<missing>'}"
+            number = (article.article_number or "").strip()
+            title = (article.title or "").strip()
+            text = (article.text or "").strip()
+            if not number:
+                issues.append(f"{label} is missing article_number.")
+            elif _INVALID_ARTICLE_NUMBER_RE.match(number) or not _VALID_ARTICLE_NUMBER_RE.match(number):
+                issues.append(f"{label} has invalid article_number {number!r}.")
+            if not title:
+                issues.append(f"{label} is missing title.")
+            if not text:
+                issues.append(f"{label} is missing textContent.")
+    return issues
+
+
+def _verify_extracted_laws_for_ingestion(
+    laws: List[ExtractedLaw],
+    source_text: str,
+) -> None:
+    """
+    Validate extracted law/article structures before RDF and vector writes.
+
+    Deterministic schema checks always run. When
+    ``INGESTION_LLM_VERIFY_ENABLED=true``, the extracted article attributes are
+    sent in small batches to the LLM service for semantic boundary validation.
+    """
+
+    issues = _basic_article_extraction_issues(laws)
+    if issues:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": "Extracted article structure failed deterministic validation.",
+                "issues": issues[:20],
+            },
+        )
+
+    if not laws or not _llm_ingestion_verify_all_enabled():
+        return
+
+    cfg = get_ingestion_config()
+    llm_url = cfg.llm_url.rstrip("/")
+    batch_size = _llm_ingestion_batch_size()
+    source_excerpt = source_text[:4000]
+
+    for law in laws:
+        articles = list(law.articles)
+        for start in range(0, len(articles), batch_size):
+            batch = articles[start : start + batch_size]
+            payload = {
+                "law_title": law.title,
+                "country_code": law.country_code,
+                "law_id": law.law_id,
+                "source_excerpt": source_excerpt,
+                "articles": [
+                    {
+                        "index": start + offset,
+                        "country_code": article.country_code,
+                        "law_id": article.law_id,
+                        "article_number": article.article_number,
+                        "title": article.title,
+                        "text": article.text,
+                        "topics": article.topics,
+                    }
+                    for offset, article in enumerate(batch)
+                ],
+            }
+            try:
+                resp = httpx.post(
+                    f"{llm_url}/ingestion/verify",
+                    json=payload,
+                    timeout=float(os.getenv("INGESTION_LLM_VERIFY_TIMEOUT_SECONDS", "300")),
+                )
+            except Exception as exc:
+                if _llm_ingestion_fail_closed():
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"LLM ingestion verification failed: {exc}",
+                    ) from exc
+                logger.warning("LLM ingestion verification failed open: %s", exc)
+                return
+
+            if resp.status_code != 200:
+                if _llm_ingestion_fail_closed():
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"LLM ingestion verification service error: {resp.text}",
+                    )
+                logger.warning("LLM ingestion verification failed open with status %s", resp.status_code)
+                return
+
+            data = resp.json()
+            invalid = [
+                item
+                for item in data.get("items", [])
+                if isinstance(item, dict) and item.get("valid") is not True
+            ]
+            if data.get("verdict") != "pass" or invalid:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "message": "LLM rejected one or more extracted article structures.",
+                        "law_id": law.law_id,
+                        "invalid_items": invalid[:20],
+                    },
+                )
+
+
+class UploadRequest(BaseModel):
+    """Payload for uploading raw legal text for ingestion."""
+
+    text: str = Field(..., description="Raw legal text or extracted document contents.")
+    jurisdiction_hint: Optional[str] = Field(
+        None,
+        description="Optional jurisdiction hint (e.g. 'KSA', 'EU').",
+    )
+    language: Optional[str] = Field(
+        None,
+        description="Optional language hint (e.g. 'en', 'ar').",
+    )
+    file_path: Optional[str] = Field(
+        None,
+        description="Filesystem path to the uploaded document, if any.",
+    )
+
+
+class PreviewResponse(BaseModel):
+    """Preview of an ingestion session."""
+
+    session_id: str
+    text: str
+    jurisdiction_hint: Optional[str]
+    language: Optional[str]
+    file_path: Optional[str] = None
+
+
+class CommitResponse(BaseModel):
+    """Response after committing an ingestion session."""
+
+    session_id: str
+    reasoner_refreshed: bool
+    statuses_synced: bool
+    indexed_chunks: Optional[int] = None
+    vector_upserts: Optional[int] = None
+    message: Optional[str] = None
+
+
+class IndexResult(BaseModel):
+    """Response after indexing a session's articles into RAG/vector."""
+
+    session_id: str
+    indexed_chunks: int
+    vector_upserts: int
+    message: Optional[str] = None
+
+
+class CommitHints(BaseModel):
+    """Optional hints for amendment-aware ingestion during commit."""
+
+    supersedes_law_iri: Optional[str] = Field(None, description="IRI of the law being superseded by this ingestion.")
+    supersedes_article_iri: Optional[str] = Field(None, description="IRI of an article being superseded.")
+    amendment_of: Optional[str] = Field(None, description="IRI of the law this document amends.")
+
+
+class SyncResult(BaseModel):
+    """Result of a vector index synchronisation operation."""
+
+    deleted: int
+    upserted: int
+    unchanged: int
+
+
+app = FastAPI(
+    title="Legal Auditor Ingestion Service",
+    version="0.1.0",
+    description=(
+        "Ingestion service responsible for accepting legal documents, "
+        "providing preview structures, and coordinating ontology updates."
+    ),
+)
+
+default_origins = ["http://localhost:4173"]
+extra_origins = get_ingestion_config().gateway_url
+if extra_origins and extra_origins not in default_origins:
+    default_origins.append(extra_origins)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=default_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+BOOTSTRAP_ONTOLOGY_INDEX = os.getenv("INGESTION_BOOTSTRAP_ONTOLOGY_INDEX", "true").lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+BOOTSTRAP_BATCH_SIZE = int(os.getenv("INGESTION_BOOTSTRAP_BATCH_SIZE", "50"))
+REQUIRE_COMPLETE_CHUNKS = (
+    os.getenv("INGESTION_REQUIRE_COMPLETE_CHUNKS", "true").lower()
+    in {"1", "true", "yes", "on"}
+)
+
+
+def _env_flag(name: str, default: str = "false") -> bool:
+    return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _llm_ingestion_repair_enabled() -> bool:
+    return _env_flag("INGESTION_LLM_VERIFY_ENABLED", "false")
+
+
+def _llm_ingestion_verify_all_enabled() -> bool:
+    return _env_flag("INGESTION_LLM_VERIFY_ALL_ENABLED", "false")
+
+
+def _llm_ingestion_fail_closed() -> bool:
+    return _env_flag("INGESTION_LLM_VERIFY_FAIL_CLOSED", "true")
+
+
+def _llm_ingestion_batch_size() -> int:
+    try:
+        return max(1, int(os.getenv("INGESTION_LLM_VERIFY_BATCH_SIZE", "8")))
+    except ValueError:
+        return 8
+
+
+_SESSIONS: Dict[str, UploadRequest] = {}
+
+
+def _is_chunk_complete(chunk: Dict[str, Any]) -> bool:
+    """
+    Ensure the chunk carries jurisdiction, topic, and status before indexing.
+
+    Missing metadata should prevent the chunk from entering the RAG/vector
+    indexes to avoid retrieval of incomplete material.
+    """
+
+    if not REQUIRE_COMPLETE_CHUNKS:
+        return True
+
+    for key in ("jurisdiction", "topic", "status"):
+        value = chunk.get(key)
+        if value is None:
+            return False
+        if isinstance(value, str) and not value.strip():
+            return False
+    return True
+
+
+def _derive_law_id_for_session(session_id: str, req: UploadRequest) -> str:
+    """
+    Derive a stable, meaningful law identifier for a session.
+
+    - For KSA PDPL documents, prefer a ``PDPL_<year>`` identifier when the
+      year can be inferred from the uploaded filename.
+    - Otherwise, if a file path is known, derive an identifier from its stem.
+    - Fall back to a session-based identifier.
+    """
+
+    default_id = f"SESSION_{session_id.replace('-', '_')}"
+
+    text_lower = (req.text or "").lower()
+    jurisdiction = (req.jurisdiction_hint or "").upper()
+
+    # Special handling for the KSA Personal Data Protection Law (PDPL).
+    if jurisdiction == "KSA" and "personal data protection law" in text_lower:
+        year: Optional[str] = None
+        if req.file_path:
+            stem = Path(req.file_path).stem
+            match = re.search(r"(20\d{2})", stem)
+            if match:
+                year = match.group(1)
+        if year:
+            return f"PDPL_{year}"
+        return "PDPL"
+
+    filename_lower = Path(req.file_path).name.lower() if req.file_path else ""
+
+    # HITECH detection must run before generic HIPAA detection because HITECH
+    # text repeatedly mentions HIPAA privacy/security law.
+    if (
+        "hitech act" in text_lower
+        or "health information technology for economic and clinical health" in text_lower
+        or "american recovery and reinvestment act" in text_lower
+        or "public law 111" in text_lower
+        or "section 13401" in text_lower
+        or "section 13402" in text_lower
+        or "sec. 13401" in text_lower
+        or "sec. 13402" in text_lower
+        or "hitech" in filename_lower
+        or "2009" in filename_lower
+    ):
+        return "HITECH_2009"
+
+    # HIPAA detection — stable identifier regardless of filename.
+    if (
+        "health insurance portability" in text_lower
+        or "hipaa" in text_lower
+        or "42 usc" in text_lower
+    ):
+        return "HIPAA_1996"
+
+    # GDPR detection (explicit text or filename cues).
+    if "gdpr" in text_lower or "general data protection regulation" in text_lower:
+        return "GDPR"
+    if req.file_path:
+        stem_lower = Path(req.file_path).stem.lower()
+        if "gdpr" in stem_lower:
+            return "GDPR"
+
+    # Generic filename-based identifier for other laws.
+    if req.file_path:
+        stem = Path(req.file_path).stem
+        cleaned = re.sub(r"[^A-Za-z0-9]+", "_", stem).strip("_")
+        if cleaned:
+            return cleaned.upper()
+
+    return default_id
+
+
+def _build_chunks_from_laws(laws) -> list[dict]:
+    """
+    Build chunk payloads from extracted law/article structures.
+    """
+    chunks = []
+    for law in laws:
+        law_identifier = law_iri(law.country_code, law.law_id)
+        for article in law.articles:
+            if not article.text or not article.text.strip():
+                logger.warning(
+                    "Skipping article %s with empty text for law %s",
+                    article.article_number,
+                    law_identifier,
+                )
+                continue
+            article_title = (article.title or f"Article {article.article_number}").strip()
+            article_text = article.text.strip()
+
+            topics = list(article.topics or [])
+            if not topics:
+                topics = detect_topics(f"{article_title} {article_text}")
+            topic = topics[0] if topics else "DataPrivacy"
+
+            article_chunks = build_hierarchical_article_chunks(
+                law_iri=law_identifier,
+                article_number=article.article_number,
+                article_title=article_title,
+                article_text=article_text,
+                topic=topic,
+                jurisdiction=law.country_code,
+                status="Active",
+            )
+
+            for candidate in article_chunks:
+                candidate["topics"] = topics
+                if not _is_chunk_complete(candidate):
+                    logger.warning(
+                        "Skipping chunk %s because required metadata is missing (jurisdiction/topic/status)",
+                        candidate.get("id"),
+                    )
+                    continue
+                chunks.append(candidate)
+    return chunks
+
+
+def _index_chunks_into_services(chunks: list[dict], req: UploadRequest) -> tuple[int, int]:
+    """
+    Send chunks to RAG and vector services.
+    Returns (rag_indexed, vector_upserts).
+    """
+
+    rag_indexed = 0
+    vector_upserts = 0
+    if not chunks:
+        return rag_indexed, vector_upserts
+
+    cfg = get_ingestion_config()
+    rag_url = cfg.rag_url.rstrip("/")
+    vector_url = cfg.vector_url.rstrip("/")
+    law_iris = sorted({str(c.get("law_iri", "")).strip() for c in chunks if c.get("law_iri")})
+
+    # Clean old index entries for the same laws before upserting fresh chunks.
+    # This keeps article-level retrieval consistent after repeated ingestion.
+    if law_iris:
+        try:
+            httpx.post(
+                f"{rag_url}/delete_by_law_iris",
+                json={"law_iris": law_iris},
+                timeout=30.0,
+            )
+        except Exception as exc:  # pragma: no cover - network-specific
+            logger.warning("RAG delete_by_law_iris failed: %s", exc)
+        try:
+            httpx.post(
+                f"{vector_url}/delete_by_law_iris",
+                json={"law_iris": law_iris},
+                timeout=30.0,
+            )
+        except Exception as exc:  # pragma: no cover - network-specific
+            logger.warning("Vector delete_by_law_iris failed: %s", exc)
+
+    try:
+        payload = {"chunks": chunks}
+        resp = httpx.post(
+            f"{rag_url}/index",
+            json=payload,
+            timeout=30.0,
+        )
+        if resp.status_code == 200:
+            rag_indexed = len(chunks)
+    except Exception as exc:  # pragma: no cover - network-specific
+        logger.error("Failed to index ingested laws into RAG: %s", exc)
+
+    for chunk in chunks:
+        try:
+            upsert_body = {
+                "id": chunk["id"],
+                "text": chunk["text"],
+                "payload": {
+                    "law_iri": chunk["law_iri"],
+                    "article_number": chunk["article_number"],
+                    "jurisdiction": chunk["jurisdiction"],
+                    "topic": chunk["topic"],
+                    "article_title": chunk.get("article_title"),
+                    "paragraph_idx": chunk.get("paragraph_idx"),
+                    "status": chunk["status"],
+                    "page_number": None,
+                    "pageindex_node_id": f"{chunk['law_iri']}#art-{chunk['article_number']}",
+                    "source_uri": req.file_path,
+                },
+            }
+            resp = httpx.post(
+                f"{vector_url}/upsert",
+                json=upsert_body,
+                timeout=30.0,
+            )
+            if resp.status_code == 200:
+                vector_upserts += 1
+        except Exception as exc:  # pragma: no cover - network-specific
+            logger.error(
+                "Failed to upsert chunk %s into vector-service: %s",
+                chunk["id"],
+                exc,
+            )
+
+    return rag_indexed, vector_upserts
+
+
+def _delete_superseded_vectors(superseded_iris: List[str]) -> None:
+    """Delete RAG/vector entries for the given superseded law IRIs."""
+    if not superseded_iris:
+        return
+    cfg = get_ingestion_config()
+    rag_url = cfg.rag_url.rstrip("/")
+    vector_url = cfg.vector_url.rstrip("/")
+    try:
+        httpx.post(
+            f"{rag_url}/delete_by_law_iris",
+            json={"law_iris": superseded_iris},
+            timeout=30.0,
+        )
+    except Exception as exc:  # pragma: no cover - network-specific
+        logger.warning("RAG delete_by_law_iris for superseded laws failed: %s", exc)
+    try:
+        httpx.post(
+            f"{vector_url}/delete_by_law_iris",
+            json={"law_iris": superseded_iris},
+            timeout=30.0,
+        )
+    except Exception as exc:  # pragma: no cover - network-specific
+        logger.warning("Vector delete_by_law_iris for superseded laws failed: %s", exc)
+
+
+def _verify_new_chunks_searchable(chunks: list[dict]) -> bool:
+    """
+    Confirm at least one newly indexed chunk can be retrieved before deleting
+    superseded vectors. This is intentionally a count-style check, not a ranking
+    quality assertion.
+    """
+
+    if not chunks:
+        return False
+
+    cfg = get_ingestion_config()
+    rag_url = cfg.rag_url.rstrip("/")
+    sample = next((c for c in chunks if c.get("law_iri")), chunks[0])
+    law_iri_value = str(sample.get("law_iri", "")).strip()
+    if not law_iri_value:
+        return False
+
+    payload = {
+        "query": str(sample.get("text", ""))[:500],
+        "topic": sample.get("topic") or "UnknownTopic",
+        "jurisdiction": sample.get("jurisdiction"),
+        "law_iris": [law_iri_value],
+        "article_number": sample.get("article_number"),
+        "law_statuses": [{"law_iri": law_iri_value, "status": "Active"}],
+        "max_chunks": 1,
+    }
+    try:
+        resp = httpx.post(
+            f"{rag_url}/retrieve",
+            json=payload,
+            timeout=30.0,
+        )
+        if resp.status_code != 200:
+            logger.warning(
+                "Post-upsert searchability check failed with status %s",
+                resp.status_code,
+            )
+            return False
+        data = resp.json()
+        return len(data.get("chunks", [])) > 0 if isinstance(data, dict) else False
+    except Exception as exc:  # pragma: no cover - network-specific
+        logger.warning("Post-upsert searchability check failed: %s", exc)
+        return False
+
+
+def _do_index_sync() -> SyncResult:
+    """
+    Delete non-Active law IRIs from RAG/vector indexes and re-upsert Active ones.
+
+    Used both by the POST /index/sync endpoint and as a recovery path when
+    vector upserts fail during commit.
+    """
+    cfg = get_ingestion_config()
+    reasoner_url = cfg.reasoner_url.rstrip("/")
+    rag_url = cfg.rag_url.rstrip("/")
+    vector_url = cfg.vector_url.rstrip("/")
+
+    statuses: Dict[str, str] = {}
+    try:
+        resp = httpx.get(
+            f"{reasoner_url}/statuses",
+            params={"force_refresh": False},
+            timeout=30.0,
+        )
+        if resp.status_code == 200:
+            payload = resp.json()
+            entries = (
+                payload.get("statuses", [])
+                if isinstance(payload, dict)
+                else payload
+                if isinstance(payload, list)
+                else []
+            )
+            for entry in entries:
+                iri = entry.get("law_iri") or entry.get("iri") or ""
+                status = entry.get("status", "")
+                if iri:
+                    statuses[iri] = status
+    except Exception as exc:  # pragma: no cover - network-specific
+        logger.error("Failed to get statuses from reasoner during index sync: %s", exc)
+
+    deleted = 0
+    upserted = 0
+    non_active_iris = [iri for iri, s in statuses.items() if s != "Active"]
+    if non_active_iris:
+        try:
+            httpx.post(
+                f"{rag_url}/delete_by_law_iris",
+                json={"law_iris": non_active_iris},
+                timeout=30.0,
+            )
+            httpx.post(
+                f"{vector_url}/delete_by_law_iris",
+                json={"law_iris": non_active_iris},
+                timeout=30.0,
+            )
+            deleted = len(non_active_iris)
+        except Exception as exc:  # pragma: no cover - network-specific
+            logger.error("Failed to delete non-Active IRIs during index sync: %s", exc)
+
+    ontology_path = cfg.ontology_file
+    if ontology_path.exists():
+        try:
+            articles = extract_article_chunks_from_ontology(ontology_path)
+            active_iris = {iri for iri, s in statuses.items() if s == "Active"}
+            active_articles = [a for a in articles if a.law_iri in active_iris] if active_iris else articles
+            if active_articles:
+                _sync_articles_into_indexes(active_articles)
+                upserted = len(active_articles)
+        except Exception as exc:  # pragma: no cover - parse/network-specific
+            logger.error("Failed to re-upsert Active articles during index sync: %s", exc)
+
+    unchanged = max(0, len(statuses) - deleted)
+    return SyncResult(deleted=deleted, upserted=upserted, unchanged=unchanged)
+
+
+@app.get("/health")
+def health() -> Dict[str, Any]:
+    """Basic health endpoint."""
+
+    cfg = get_ingestion_config()
+    return {
+        "status": "ok",
+        "ontology_file": str(cfg.ontology_file),
+        "gateway_url": cfg.gateway_url,
+        "graphdb_url": cfg.graphdb_url,
+        "graphdb_repository_id": cfg.graphdb_repository_id,
+        "reasoner_url": cfg.reasoner_url,
+        "ingestion_url": cfg.ingestion_url,
+        "ontology_is_source_of_truth": cfg.ontology_is_source_of_truth,
+    }
+
+
+@app.post("/upload", response_model=PreviewResponse)
+async def upload(
+    file: Optional[UploadFile] = File(
+        None, description="Optional uploaded legal document (text)."
+    ),
+    text: Optional[str] = Form(
+        None, description="Raw legal text (used when no file is provided)."
+    ),
+    jurisdiction_hint: Optional[str] = Form(
+        None, description="Optional jurisdiction hint (e.g. 'KSA', 'EU')."
+    ),
+    language: Optional[str] = Form(
+        None, description="Optional language hint (e.g. 'en', 'ar')."
+    ),
+) -> PreviewResponse:
+    """
+    Start a new ingestion session from an uploaded file or raw text.
+
+    For now this stores the text content and metadata; later stages will attach
+    structured law/article extraction results.
+    """
+
+    if file is None and (text is None or not text.strip()):
+        if REQUIRE_PDF_UPLOAD:
+            raise HTTPException(
+                status_code=400,
+                detail="PDF upload is required. Provide file input with a .pdf document.",
+            )
+        raise HTTPException(
+            status_code=400,
+            detail="Either a file or non-empty text must be provided.",
+        )
+
+    file_path: Optional[Path] = None
+    final_text: str
+
+    if file is not None:
+        raw_bytes = await file.read()
+        is_pdf = _is_pdf_candidate(file, raw_bytes)
+        if REQUIRE_PDF_UPLOAD and not is_pdf:
+            raise HTTPException(
+                status_code=400,
+                detail="Only PDF uploads are supported in the current pipeline.",
+            )
+        try:
+            if is_pdf:
+                final_text = _extract_pdf_text(raw_bytes, file.filename or "document.pdf")
+            else:
+                final_text = _decode_file_bytes(raw_bytes)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Failed to extract text from uploaded file: {exc}",
+            ) from exc
+
+        if not final_text.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded file does not contain extractable text.",
+            )
+
+        country = (jurisdiction_hint or "UNK").upper()
+        base_name = (file.filename or "document").strip() or "document"
+        stem = re.sub(r"[^A-Za-z0-9]+", "_", Path(base_name).stem) or "document"
+        timestamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+        filename = f"{country}_{stem}_{timestamp}.txt"
+        file_path = DOCS_DIR / filename
+
+        with file_path.open("w", encoding="utf-8") as f:
+            f.write(final_text)
+
+        index = _load_docs_index()
+        index[str(file_path)] = {
+            "jurisdiction_hint": jurisdiction_hint,
+            "language": language,
+            "law_iris": [],
+        }
+        _save_docs_index(index)
+    else:
+        final_text = text or ""
+
+    session_id = str(uuid.uuid4())
+    req = UploadRequest(
+        text=final_text,
+        jurisdiction_hint=jurisdiction_hint,
+        language=language,
+        file_path=str(file_path) if file_path is not None else None,
+    )
+    _SESSIONS[session_id] = req
+
+    return PreviewResponse(
+        session_id=session_id,
+        text=req.text,
+        jurisdiction_hint=req.jurisdiction_hint,
+        language=req.language,
+        file_path=req.file_path,
+    )
+
+
+@app.get("/preview/{session_id}", response_model=PreviewResponse)
+def preview(session_id: str) -> PreviewResponse:
+    """
+    Retrieve a preview of the ingestion session.
+
+    Currently this returns the raw text and metadata; future iterations will
+    provide a structured breakdown into laws and articles.
+    """
+
+    req = _SESSIONS.get(session_id)
+    if not req:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    return PreviewResponse(
+        session_id=session_id,
+        text=req.text,
+        jurisdiction_hint=req.jurisdiction_hint,
+        language=req.language,
+        file_path=req.file_path,
+    )
+
+
+@app.post("/commit/{session_id}", response_model=CommitResponse)
+def commit(
+    session_id: str,
+    hints: Optional[CommitHints] = Body(default=None),
+) -> CommitResponse:
+    """
+    Commit the ingestion session.
+
+    Accepts optional ``CommitHints`` for amendment-aware ingestion: when hints
+    name a superseded law IRI, new vectors are upserted first and the old law's
+    vectors are deleted only after a successful upsert, preventing zero-retrieval
+    windows. If no explicit hints are given, the text is scanned for amendment
+    cue words (amends, supersedes, replaces, repeals) as a fallback.
+    """
+
+    req = _SESSIONS.get(session_id)
+    if not req:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    cfg = get_ingestion_config()
+    # 1. Extract structured laws/articles from the session text.
+    law_id = _derive_law_id_for_session(session_id, req)
+    laws = extract_laws_and_articles(
+        text=req.text,
+        jurisdiction_hint=req.jurisdiction_hint,
+        law_id=law_id,
+    )
+    laws = _prepare_extracted_laws_for_ingestion(laws, req.text)
+
+    # Determine superseded IRIs: explicit hints take precedence over text detection.
+    superseded_iris: List[str] = []
+    if hints is not None and any([hints.supersedes_law_iri, hints.supersedes_article_iri, hints.amendment_of]):
+        if hints.supersedes_law_iri:
+            superseded_iris.append(hints.supersedes_law_iri)
+        if hints.supersedes_article_iri:
+            superseded_iris.append(hints.supersedes_article_iri)
+        if hints.amendment_of:
+            superseded_iris.append(hints.amendment_of)
+    else:
+        superseded_iris = detect_amendment_superseded_iris(req.text)
+
+    if laws:
+        # 2. Build RDF graph, record supersession relationships, merge into ontology.
+        try:
+            law_graph = build_law_graph(laws)
+
+            if superseded_iris:
+                new_law_iri_str = law_iri(laws[0].country_code, laws[0].law_id)
+                for old_iri in superseded_iris:
+                    add_supersession_triple(law_graph, old_iri, new_law_iri_str)
+
+            for old_iri in get_superseded_iris(law_graph):
+                if old_iri not in superseded_iris:
+                    superseded_iris.append(old_iri)
+
+            merge_law_graph_into_ontology(cfg.ontology_file, law_graph)
+        except Exception as exc:  # pragma: no cover - IO/parse specific
+            logger.error("Failed to merge ingested laws into ontology: %s", exc)
+
+        # 3. Push the same graph into GraphDB via SPARQL Update.
+        try:
+            push_law_graph_to_graphdb(
+                law_graph,
+                graphdb_url=cfg.graphdb_url,
+                repository_id=cfg.graphdb_repository_id,
+            )
+        except Exception as exc:  # pragma: no cover - network-specific
+            logger.error("Failed to push ingested laws to GraphDB: %s", exc)
+
+    # 4. Index new articles: upsert first, then delete superseded vectors
+    #    to prevent zero-retrieval windows during amendment transitions.
+    indexed_chunks = 0
+    vector_upserts = 0
+    recovery_triggered = False
+    try:
+        chunks = _build_chunks_from_laws(laws)
+        if chunks:
+            indexed_chunks, vector_upserts = _index_chunks_into_services(chunks, req)
+
+            # Delete superseded law vectors only after successful upserts are
+            # confirmed searchable, preventing zero-retrieval windows.
+            if superseded_iris and vector_upserts > 0:
+                if _verify_new_chunks_searchable(chunks):
+                    _delete_superseded_vectors(superseded_iris)
+                else:
+                    logger.warning(
+                        "Skipping superseded vector deletion for session %s because "
+                        "new chunks were not searchable; triggering recovery sync",
+                        session_id,
+                    )
+                    recovery_triggered = True
+                    try:
+                        _do_index_sync()
+                    except Exception as exc:
+                        logger.error("Recovery index sync failed: %s", exc)
+
+            # Recovery path: if upserts failed but chunks existed, trigger sync.
+            if vector_upserts == 0 and len(chunks) > 0:
+                logger.warning(
+                    "Vector upserts failed for session %s; triggering recovery sync",
+                    session_id,
+                )
+                recovery_triggered = True
+                try:
+                    _do_index_sync()
+                except Exception as exc:
+                    logger.error("Recovery index sync failed: %s", exc)
+    except Exception as exc:  # pragma: no cover - network-specific
+        logger.error("Failed to index ingested laws into RAG/vector: %s", exc)
+
+    # 5. Trigger Reasoner refresh and status sync so new laws participate in
+    #    lifecycle reasoning and status export.
+    reasoner_url = cfg.reasoner_url.rstrip("/")
+    refreshed = False
+    synced = False
+    message_parts = []
+
+    try:
+        resp = httpx.get(
+            f"{reasoner_url}/statuses",
+            params={"force_refresh": True},
+            timeout=30.0,
+        )
+        if resp.status_code == 200:
+            refreshed = True
+            message_parts.append("Reasoner statuses refreshed.")
+        else:
+            logger.error("Reasoner refresh failed with status %s", resp.status_code)
+            message_parts.append(
+                f"Reasoner refresh failed with status {resp.status_code}."
+            )
+    except Exception as exc:  # pragma: no cover - network-specific
+        logger.error("Reasoner refresh request failed: %s", exc)
+        message_parts.append("Reasoner refresh request failed.")
+
+    try:
+        resp_sync = httpx.post(
+            f"{reasoner_url}/statuses/sync",
+            timeout=30.0,
+        )
+        if resp_sync.status_code == 200:
+            synced = True
+            message_parts.append("Reasoner statuses synced to GraphDB.")
+        else:
+            logger.error(
+                "Reasoner status sync failed with status %s", resp_sync.status_code
+            )
+            message_parts.append(
+                f"Reasoner status sync failed with status {resp_sync.status_code}."
+            )
+    except Exception as exc:  # pragma: no cover - network-specific
+        logger.error("Reasoner status sync request failed: %s", exc)
+        message_parts.append("Reasoner status sync request failed.")
+
+    if recovery_triggered:
+        message_parts.append("Recovery index sync triggered after vector index update could not be verified.")
+
+    return CommitResponse(
+        session_id=session_id,
+        reasoner_refreshed=refreshed,
+        statuses_synced=synced,
+        indexed_chunks=indexed_chunks,
+        vector_upserts=vector_upserts,
+        message=" ".join(message_parts) if message_parts else None,
+    )
+
+
+@app.post("/commit_ontology/{session_id}", response_model=CommitResponse)
+def commit_ontology(session_id: str) -> CommitResponse:
+    """
+    Commit ingestion session into ontology/GraphDB and refresh reasoner,
+    without indexing into RAG/vector.
+    """
+
+    req = _SESSIONS.get(session_id)
+    if not req:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    cfg = get_ingestion_config()
+    law_id = _derive_law_id_for_session(session_id, req)
+    laws = extract_laws_and_articles(
+        text=req.text,
+        jurisdiction_hint=req.jurisdiction_hint,
+        law_id=law_id,
+    )
+    laws = _prepare_extracted_laws_for_ingestion(laws, req.text)
+
+    if laws:
+        try:
+            law_graph = build_law_graph(laws)
+            merge_law_graph_into_ontology(cfg.ontology_file, law_graph)
+            push_law_graph_to_graphdb(
+                law_graph,
+                graphdb_url=cfg.graphdb_url,
+                repository_id=cfg.graphdb_repository_id,
+            )
+        except Exception as exc:  # pragma: no cover
+            logger.error("Failed ontology/GraphDB commit: %s", exc)
+
+    # Trigger Reasoner refresh and status sync
+    reasoner_url = cfg.reasoner_url.rstrip("/")
+    refreshed = False
+    synced = False
+    message_parts: list[str] = []
+
+    try:
+        resp = httpx.get(
+            f"{reasoner_url}/statuses",
+            params={"force_refresh": True},
+            timeout=30.0,
+        )
+        if resp.status_code == 200:
+            refreshed = True
+            message_parts.append("Reasoner statuses refreshed.")
+        else:
+            message_parts.append(f"Reasoner refresh failed with status {resp.status_code}.")
+    except Exception as exc:  # pragma: no cover
+        message_parts.append(f"Reasoner refresh request failed: {exc}")
+
+    try:
+        resp_sync = httpx.post(
+            f"{reasoner_url}/statuses/sync",
+            timeout=30.0,
+        )
+        if resp_sync.status_code == 200:
+            synced = True
+            message_parts.append("Reasoner statuses synced to GraphDB.")
+        else:
+            message_parts.append(f"Reasoner status sync failed with status {resp_sync.status_code}.")
+    except Exception as exc:  # pragma: no cover
+        message_parts.append(f"Reasoner status sync request failed: {exc}")
+
+    return CommitResponse(
+        session_id=session_id,
+        reasoner_refreshed=refreshed,
+        statuses_synced=synced,
+        message=" ".join(message_parts) if message_parts else None,
+    )
+
+
+@app.post("/index_vectors/{session_id}", response_model=IndexResult)
+def index_vectors(session_id: str) -> IndexResult:
+    """
+    Index a previously uploaded session into RAG/vector without touching ontology.
+    """
+
+    req = _SESSIONS.get(session_id)
+    if not req:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    law_id = _derive_law_id_for_session(session_id, req)
+    laws = extract_laws_and_articles(
+        text=req.text,
+        jurisdiction_hint=req.jurisdiction_hint,
+        law_id=law_id,
+    )
+    laws = _prepare_extracted_laws_for_ingestion(laws, req.text)
+
+    chunks = _build_chunks_from_laws(laws)
+    rag_count = 0
+    vec_count = 0
+    try:
+        rag_count, vec_count = _index_chunks_into_services(chunks, req)
+    except Exception as exc:  # pragma: no cover
+        logger.error("Indexing session %s into RAG/vector failed: %s", session_id, exc)
+
+    return IndexResult(
+        session_id=session_id,
+        indexed_chunks=rag_count,
+        vector_upserts=vec_count,
+        message="Indexed into RAG/vector" if (rag_count or vec_count) else "No chunks indexed",
+    )
+
+
+@app.post("/index/sync", response_model=SyncResult)
+def index_sync() -> SyncResult:
+    """
+    Synchronise vector indexes with current ontology state.
+
+    Queries the Reasoner for live law statuses, deletes vectors for non-Active
+    IRIs, and re-upserts vectors for Active IRIs from the ontology. Intended
+    both as a manual recovery endpoint and as an automated repair step after
+    failed upserts during commit.
+    """
+    return _do_index_sync()
+
+
+__all__ = ["app"]
+def _sync_articles_into_indexes(chunks: list[ArticleChunk]) -> None:
+    """
+    Upsert article chunks into the RAG index and vector-service.
+    """
+
+    if not chunks:
+        return
+
+    cfg = get_ingestion_config()
+    rag_url = cfg.rag_url.rstrip("/")
+    vector_url = cfg.vector_url.rstrip("/")
+
+    # RAG bulk index
+    try:
+        payload = build_rag_index_payload(chunks)
+        httpx.post(
+            f"{rag_url}/index",
+            json=payload,
+            timeout=30.0,
+        )
+    except Exception as exc:  # pragma: no cover - network-specific
+        logger.error("Failed to index ontology articles into RAG: %s", exc)
+
+    # Vector upserts (best-effort, per-chunk)
+    upserts = build_vector_upsert_payloads(chunks)
+    for body in upserts:
+        try:
+            httpx.post(
+                f"{vector_url}/upsert",
+                json=body,
+                timeout=30.0,
+            )
+        except Exception as exc:  # pragma: no cover - network-specific
+            logger.error(
+                "Failed to upsert article %s into vector-service: %s",
+                body.get("id"),
+                exc,
+            )
+
+
+def bootstrap_index_from_ontology() -> None:
+    """
+    On startup, read existing ontology articles and push them into RAG/vector.
+    """
+
+    if not BOOTSTRAP_ONTOLOGY_INDEX:
+        logger.info("Ontology bootstrap indexing disabled via env")
+        return
+
+    cfg = get_ingestion_config()
+    ontology_path = cfg.ontology_file
+    if not ontology_path.exists():
+        logger.warning("Ontology file not found for bootstrap indexing: %s", ontology_path)
+        return
+
+    try:
+        articles = extract_article_chunks_from_ontology(ontology_path)
+    except Exception as exc:  # pragma: no cover - parse specific
+        logger.error("Failed to extract articles from ontology for bootstrap: %s", exc)
+        return
+
+    if not articles:
+        logger.info("No articles found in ontology for bootstrap indexing")
+        return
+
+    logger.info("Bootstrapping %d ontology articles into RAG/vector", len(articles))
+    law_iris = sorted({a.law_iri for a in articles if a.law_iri})
+    rag_url = cfg.rag_url.rstrip("/")
+    vector_url = cfg.vector_url.rstrip("/")
+    if law_iris:
+        try:
+            httpx.post(
+                f"{rag_url}/delete_by_law_iris",
+                json={"law_iris": law_iris},
+                timeout=30.0,
+            )
+        except Exception as exc:  # pragma: no cover - network-specific
+            logger.warning("Bootstrap RAG delete_by_law_iris failed: %s", exc)
+        try:
+            httpx.post(
+                f"{vector_url}/delete_by_law_iris",
+                json={"law_iris": law_iris},
+                timeout=30.0,
+            )
+        except Exception as exc:  # pragma: no cover - network-specific
+            logger.warning("Bootstrap vector delete_by_law_iris failed: %s", exc)
+
+    # Batch to avoid oversized requests
+    batch_size = max(1, BOOTSTRAP_BATCH_SIZE)
+    for i in range(0, len(articles), batch_size):
+        batch = articles[i : i + batch_size]
+        _sync_articles_into_indexes(batch)
+
+
+@app.on_event("startup")
+def _on_startup() -> None:
+    if not BOOTSTRAP_ONTOLOGY_INDEX:
+        logger.info("Ontology bootstrap indexing is disabled on startup.")
+        return
+
+    def _bootstrap_task() -> None:
+        try:
+            bootstrap_index_from_ontology()
+        except Exception:
+            logger.exception("Bootstrap indexer task failed during startup")
+
+    # Run bootstrap indexing asynchronously so readiness/probes do not block on long
+    # ontology sync operations.
+    threading.Thread(target=_bootstrap_task, name="ontology-bootstrap", daemon=True).start()

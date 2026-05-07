@@ -1,0 +1,50 @@
+Ontology-Governed Legal Filtering
+
+Reasoner temporal logic: Not implemented. services/reasoner_service.py reads hasEffectiveDate/hasExpiryDate but never uses dates; statuses are only what the ontology stores or SWRL infers (LegalRuleOntology.ttl). sync_reasoner is optional and off by default. Feasible to add date-based inference via SWRL or Python post-processing.
+Statuses end-to-end: /statuses returns whatever is cached; ingestion sets hasStatus Active for new laws (services/common/ingestion_rdf.py). RAG/vector do not consume live reasoner statuses; they assume stored payload status. Feasible to plumb reasoner output into retrieval.
+Retrieval enforcement: RAG filters hardcode status == "Active" (services/rag_service.py:_filter_indices; services/vector_service.py:SearchFilters.status default) and do not use reasoner snapshots or unknown fallback. Feasible to add a status map and widen filter logic.
+Ontology completeness checks: No SPARQL completeness check before indexing; ingestion indexes even if jurisdiction/topic missing. Feasible to add a pre-index validation step and reject/flag incomplete chunks.
+
+---SWRL and SHACL-Based Policy Enforcement---
+
+Input gate: None. Gateway always calls LLM unless article lookup (services/gateway_service.py). Feasible to add pre-LLM SHACL/rule gate.
+SHACL shapes: Only output shapes for superseded/jurisdiction/PII/injection (shapes/validator_shapes.ttl). No input shapes, no “must cite IRI”/topic/status shapes. Feasible to extend shapes and validator.
+Reasoner rules: SWRL covers default active, superseded, and expiry with fixed date in TTL; no dynamic “today” logic, no future-effective guard. Feasible with SWRL built-ins or Python reasoning.
+Tests: SHACL/SWRL lifecycle tests do not exist for these scenarios. Feasible to add in tests.
+
+---Dynamic RAG Index Management----
+
+Status sync → index: No job/process to re-tag or delete non-Active chunks. Ingestion writes status once and never revisits (services/ingestion_service.py). Feasible via background reconcile using reasoner/GraphDB.
+Index metadata: Chunks carry status and embedding_version in vector payload, but not updated on status flip. Feasible to reindex on changes.
+Retrieval: Uses stored payload status, not live reasoner map. Feasible to inject live status filter.
+Observability: No metrics for desync/reconcile. Feasible via Prometheus counters.
+Tests: No status-flip coverage. Feasible to add.
+
+----End-to-End Auditable Architecture----
+
+Provenance depth: Audit entries store hash + llm/validation but no reasoning snapshot, retrieval filters, or status version (services/audit_service.py). Feasible to enrich payload.
+Integrity verification/export: No periodic hash verification or export endpoint. Feasible to add.
+Chain of custody: No signing/anchoring. Feasible (local file/ledger).
+Tests: No hash verification/tamper tests beyond basic creation. Feasible to add.
+
+----Cross-Jurisdictional Legal Reasoning----
+
+Ontology mappings: None for cross-regime equivalence; only belongsToJurisdiction. Feasible to add properties and rules.
+NLU compare intent: Basic keyword + count logic; does not pass multiple jurisdictions downstream (services/nlu_service.py). Feasible to extend.
+Retrieval dual coverage: Filters accept one jurisdiction; provenance already includes jurisdiction. Feasible to support dual queries and pairing results.
+LLM/validator for comparisons: Prompt is single-jurisdiction; validator has no “must cover both” shape. Feasible to add.
+Tests: No multi-jurisdiction comparison tests. Feasible to add.
+
+---Secure and Ethical AI Mediation Layer (dual gate)----
+
+Input Gate: Not present. Feasible to add a pre-LLM block/strip step and refusal path.
+Output Validator hardening: Simple regexes plus SHACL for PII/superseded/jurisdiction/injection (services/validator_service.py); no leakage/hallucination/forbidden-topic checks. Feasible to expand.
+Policy config: No externalized allow/deny lists; patterns are hardcoded. Feasible to move to config/env.
+Sandboxed execution: LLM is always called (aside from article lookup); no timeout skip-on-block path. Feasible to enforce skip when blocked and log/audit blocks.
+Tests: No block/allow path coverage. Feasible to add.
+
+---General enabling tasks----
+
+Config plumbing: Dates/jurisdictions/status rules not configurable; RAG status/jurisdiction filters partly hardcoded. Feasible to expose via env/config.
+Documentation: README/docs lack lifecycle/gate/reconcile runbooks. Feasible to update.
+Monitoring: Metrics exist for ingestion/health only; none for gate blocks, validation failures, reconcile, or status drift. Feasible to instrument with Prometheus.

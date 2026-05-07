@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Iterable, List
+
+from rdflib import BNode, Graph, Literal, Namespace, RDF, URIRef  # type: ignore[import-untyped]
+from rdflib.namespace import XSD  # type: ignore[import-untyped]
+
+from services.common.ontology_config import (
+    BASE_IRI,
+    JURISDICTIONS,
+    TOPICS,
+    article_iri,
+    law_iri,
+)
+from services.common.ingestion_extraction import ExtractedArticle, ExtractedLaw
+
+
+ONTO = Namespace(BASE_IRI)
+
+
+def _topics_for_law(law: ExtractedLaw) -> List[str]:
+    seen: set[str] = set()
+    for article in law.articles:
+        for topic in article.topics:
+            seen.add(topic)
+    return sorted(seen)
+
+
+def build_law_graph(laws: Iterable[ExtractedLaw]) -> Graph:
+    """
+    Build an RDF graph representing extracted laws and articles.
+
+    The graph is consistent with the LegalRuleOntology.Core vocabulary:
+    - Law individuals use `law_iri(country_code, law_id)` and rdf:type :Law.
+    - Article individuals use `article_iri` and rdf:type :Article.
+    - Jurisdictions and topics reuse the configured IRIs.
+    """
+
+    g = Graph()
+
+    for law in laws:
+        law_uri = URIRef(law_iri(law.country_code, law.law_id))
+        g.add((law_uri, RDF.type, ONTO.Law))
+        g.add((law_uri, ONTO.title, Literal(law.title)))
+
+        # Optional lifecycle dates.
+        if law.effective_date:
+            g.add(
+                (
+                    law_uri,
+                    ONTO.hasEffectiveDate,
+                    Literal(law.effective_date, datatype=XSD.date),
+                )
+            )
+        if law.expiry_date:
+            g.add(
+                (
+                    law_uri,
+                    ONTO.hasExpiryDate,
+                    Literal(law.expiry_date, datatype=XSD.date),
+                )
+            )
+
+        # Default lifecycle status: Active (can be refined by the reasoner).
+        g.add((law_uri, ONTO.hasStatus, ONTO.Active))
+
+        jurisdiction = JURISDICTIONS.get(law.country_code)
+        if jurisdiction is not None:
+            g.add((law_uri, ONTO.belongsToJurisdiction, URIRef(jurisdiction.iri)))
+
+        for topic_code in _topics_for_law(law):
+            topic = TOPICS.get(topic_code)
+            if topic is not None:
+                g.add((law_uri, ONTO.coversTopic, URIRef(topic.iri)))
+
+        for article in law.articles:
+            article_uri = URIRef(
+                article_iri(article.country_code, article.law_id, article.article_number)
+            )
+            g.add((article_uri, RDF.type, ONTO.Article))
+            g.add((article_uri, ONTO.title, Literal(article.title)))
+            g.add((article_uri, ONTO.articleNumber, Literal(article.article_number)))
+            g.add((article_uri, ONTO.textContent, Literal(article.text)))
+
+            if jurisdiction is not None:
+                g.add(
+                    (
+                        article_uri,
+                        ONTO.belongsToJurisdiction,
+                        URIRef(jurisdiction.iri),
+                    )
+                )
+
+            for topic_code in article.topics:
+                topic = TOPICS.get(topic_code)
+                if topic is not None:
+                    g.add((article_uri, ONTO.coversTopic, URIRef(topic.iri)))
+
+            # Link article back to its parent law using hasStatement directly.
+            g.add((law_uri, ONTO.hasStatement, article_uri))
+
+    return g
+
+
+def merge_law_graph_into_ontology(ontology_path: Path, law_graph: Graph) -> None:
+    """
+    Merge a law graph into the main ontology file.
+
+    This helper loads the existing ontology, adds the new triples, and
+    serializes it back to Turtle. RDFLib's set semantics ensure duplicate
+    triples are ignored.
+    """
+
+    base = Graph()
+    base.parse(ontology_path.as_posix(), format="turtle")
+
+    for triple in law_graph:
+        base.add(triple)
+
+    base.serialize(destination=ontology_path.as_posix(), format="turtle")
+
+
+def get_superseded_iris(graph: Graph) -> List[str]:
+    """Return IRIs of all subjects with an isSupersededBy triple in *graph*."""
+    superseded: List[str] = []
+    for subj, _pred, _obj in graph.triples((None, ONTO.isSupersededBy, None)):
+        iri = str(subj)
+        if iri not in superseded:
+            superseded.append(iri)
+    return superseded
+
+
+def add_supersession_triple(graph: Graph, superseded_iri: str, superseding_iri: str) -> None:
+    """Add ``<superseded_iri> isSupersededBy <superseding_iri>`` to *graph*."""
+    try:
+        graph.add((URIRef(superseded_iri), ONTO.isSupersededBy, URIRef(superseding_iri)))
+    except Exception:
+        pass
+
+
+__all__ = [
+    "build_law_graph",
+    "merge_law_graph_into_ontology",
+    "get_superseded_iris",
+    "add_supersession_triple",
+]

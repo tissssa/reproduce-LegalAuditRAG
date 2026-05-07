@@ -1,0 +1,31 @@
+{
+  "description": "Request payload sent to the SPARQL endpoint.",
+  "properties": {
+    "query": {
+      "description": "SPARQL SELECT / ASK query string.",
+      "title": "Query",
+      "type": "string"
+    },
+    "query_type": {
+      "default": "SELECT",
+      "description": "High-level query type used for routing/validation.",
+      "enum": [
+        "SELECT",
+        "ASK"
+      ],
+      "title": "Query Type",
+      "type": "string"
+    },
+    "use_inference": {
+      "default": true,
+      "description": "Whether the triplestore should apply reasoning/inference.",
+      "title": "Use Inference",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "title": "SPARQLQuery",
+  "type": "object"
+}

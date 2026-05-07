@@ -1,0 +1,198 @@
+{
+  "$defs": {
+    "LLMResponse": {
+      "description": "Canonicalized LLM response used across the system.",
+      "properties": {
+        "answer": {
+          "description": "Model-generated answer text.",
+          "title": "Answer",
+          "type": "string"
+        },
+        "citations": {
+          "description": "List of cited law IRIs or article identifiers.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Citations",
+          "type": "array"
+        },
+        "raw_model_info": {
+          "additionalProperties": true,
+          "description": "Optional raw metadata about the model call (tokens, model id, etc.).",
+          "title": "Raw Model Info",
+          "type": "object"
+        },
+        "validity": {
+          "default": "tentative",
+          "description": "Self-reported validity status before SHACL validation.",
+          "enum": [
+            "tentative",
+            "valid",
+            "invalid"
+          ],
+          "title": "Validity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "answer"
+      ],
+      "title": "LLMResponse",
+      "type": "object"
+    },
+    "NLUResult": {
+      "description": "Normalized NLU output shared across services.",
+      "properties": {
+        "constraints": {
+          "additionalProperties": true,
+          "description": "Optional structured constraints derived from the query (date ranges, entities, filters, etc.).",
+          "title": "Constraints",
+          "type": "object"
+        },
+        "intent": {
+          "description": "High-level intent label (e.g. 'legal_query').",
+          "title": "Intent",
+          "type": "string"
+        },
+        "jurisdiction": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Normalized jurisdiction identifier (e.g. 'KSA', 'EU').",
+          "title": "Jurisdiction"
+        },
+        "risk": {
+          "description": "List of risk flags (e.g. ['pii_request']).",
+          "items": {
+            "type": "string"
+          },
+          "title": "Risk",
+          "type": "array"
+        },
+        "topic": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Ontology-aligned topic identifier (e.g. 'DataPrivacy').",
+          "title": "Topic"
+        }
+      },
+      "required": [
+        "intent"
+      ],
+      "title": "NLUResult",
+      "type": "object"
+    },
+    "ReasonerStatus": {
+      "description": "Status classification for a single law instance.",
+      "properties": {
+        "law_iri": {
+          "description": "Canonical IRI of the law or article.",
+          "title": "Law Iri",
+          "type": "string"
+        },
+        "source_graph": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Named graph or dataset from which this status was derived.",
+          "title": "Source Graph"
+        },
+        "status": {
+          "default": "Unknown",
+          "description": "Reasoner-assigned lifecycle status for the law.",
+          "enum": [
+            "Active",
+            "Superseded",
+            "Deprecated",
+            "Unknown"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "valid_from": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional start of validity interval.",
+          "title": "Valid From"
+        },
+        "valid_to": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional end of validity interval.",
+          "title": "Valid To"
+        }
+      },
+      "required": [
+        "law_iri"
+      ],
+      "title": "ReasonerStatus",
+      "type": "object"
+    }
+  },
+  "description": "Request sent to the SHACL-based output validator.",
+  "properties": {
+    "law_statuses": {
+      "description": "Status information for all referenced laws.",
+      "items": {
+        "$ref": "#/$defs/ReasonerStatus"
+      },
+      "title": "Law Statuses",
+      "type": "array"
+    },
+    "llm_response": {
+      "$ref": "#/$defs/LLMResponse",
+      "description": "Raw LLM response to be validated."
+    },
+    "nlu_result": {
+      "$ref": "#/$defs/NLUResult",
+      "description": "Structured NLU output associated with the query."
+    },
+    "user_query": {
+      "description": "Original user query text.",
+      "title": "User Query",
+      "type": "string"
+    }
+  },
+  "required": [
+    "user_query",
+    "nlu_result",
+    "llm_response"
+  ],
+  "title": "ValidationRequest",
+  "type": "object"
+}

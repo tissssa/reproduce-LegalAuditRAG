@@ -1,0 +1,2177 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request, Response, UploadFile, File
+from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+
+from services.common import (
+    LLMRequest,
+    LLMResponse,
+    NLURequest,
+    NLUResult,
+    RAGRetrievalRequest,
+    RAGRetrievalResponse,
+    RAGChunk,
+    ReasonerStatus,
+    ValidationRequest,
+    ValidationResult,
+)
+from services.common.law_resolution import resolve_law_iris_from_query
+from services.common.sparql_builder import (
+    SPARQLError,
+    build_candidate_query,
+    execute_sparql,
+    parse_sparql_result,
+)
+
+
+GATEWAY_TIMEOUT_SECONDS = float(os.getenv("GATEWAY_TIMEOUT_SECONDS", "300.0"))
+GATEWAY_ARTICLE_EXPLANATION_TIMEOUT_SECONDS = float(
+    os.getenv("GATEWAY_ARTICLE_EXPLANATION_TIMEOUT_SECONDS", "20.0")
+)
+BATCH_RESULTS_DIR = Path(os.getenv("BATCH_RESULTS_DIR", "batch_results")).resolve()
+MAX_BATCH_SIZE = int(os.getenv("BATCH_MAX_LINES", "200"))
+GATEWAY_ENABLE_LLM_RERANK = os.getenv("GATEWAY_ENABLE_LLM_RERANK", "true").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+GATEWAY_SPARQL_GROUNDING = os.getenv("GATEWAY_SPARQL_GROUNDING", "true").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
+NLU_URL = os.getenv("NLU_URL", "http://localhost:8002")
+REASONER_URL = os.getenv("REASONER_URL", "http://localhost:8001")
+RAG_URL = os.getenv("RAG_URL", "http://localhost:8003")
+LLM_URL = os.getenv("LLM_URL", "http://localhost:8004")
+VALIDATOR_URL = os.getenv("VALIDATOR_URL", "http://localhost:8005")
+AUDIT_URL = os.getenv("AUDIT_URL", "http://localhost:8006")
+INGESTION_URL = os.getenv("INGESTION_URL", "http://localhost:8007")
+
+
+app = FastAPI(
+    title="Legal Auditor API Gateway",
+    version="0.1.0",
+    description=(
+        "Orchestrates NLU, Reasoner, RAG, LLM, Validator and Audit services "
+        "into a single `/query` endpoint."
+    ),
+)
+
+# CORS configuration to allow the web GUI (default Vite dev server) to call
+# the gateway from a different origin.
+default_origins = ["http://localhost:4173"]
+extra_origins = os.getenv("GATEWAY_CORS_ORIGINS")
+if extra_origins:
+    default_origins.extend(o.strip() for o in extra_origins.split(",") if o.strip())
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=default_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+BATCH_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+class GatewayQueryRequest(NLURequest):
+    """
+    High-level query request for the gateway.
+
+    Extends the basic NLURequest (user text + optional language) with
+    optional hints.
+    """
+
+    topic_hint: Optional[str] = None
+    jurisdiction_hint: Optional[str] = None
+    max_chunks: int = 10
+    bypass_reasoner: bool = False
+    bypass_validator: bool = False
+
+
+class GatewayQueryResponse(ValidationResult):
+    """
+    Final gateway response.
+
+    Includes the validated answer, validator result fields, and audit hash.
+    """
+
+    answer: LLMResponse
+    audit_hash: str
+
+
+def _handle_httpx_error(exc: Exception, service_name: str) -> None:
+    raise HTTPException(
+        status_code=502,
+        detail=f"{service_name} service unreachable or failed: {exc}",
+    ) from exc
+
+
+def _now_ms() -> float:
+    return time.perf_counter() * 1000.0
+
+
+def _percentiles(values: List[float]) -> Dict[str, float]:
+    if not values:
+        return {"p50": 0.0, "p95": 0.0, "p99": 0.0}
+    sorted_vals = sorted(values)
+    n = len(sorted_vals)
+    def pick(p: float) -> float:
+        idx = min(n - 1, int(p * n))
+        return sorted_vals[idx]
+    return {
+        "p50": pick(0.5),
+        "p95": pick(0.95),
+        "p99": pick(0.99),
+    }
+
+
+_SUMMARY_CUE_RE = re.compile(
+    r"\b(summarize|summary|briefly|short\s+summary|in\s+\d+\s*(?:-|to)\s*\d+\s*sentences?)\b",
+    re.IGNORECASE,
+)
+_SUMMARY_EXCEPTION_RE = re.compile(
+    r"\b(exception|exceptions|without\s+consent|no\s+consent|unless|except)\b",
+    re.IGNORECASE,
+)
+_ARTICLE_ABOUT_RE = re.compile(r"\barticle\b.*\babout\b|\bwhat is article\b", re.IGNORECASE)
+_ARTICLE_FULL_TEXT_RE = re.compile(
+    r"\b(full\s+text|verbatim|quote|exact\s+text|show\s+(?:me\s+)?(?:the\s+)?(?:section|article)|"
+    r"display\s+(?:the\s+)?(?:section|article)|text\s+of\s+(?:section|article))\b",
+    re.IGNORECASE,
+)
+_CONSENT_QUERY_RE = re.compile(r"\bconsent\b", re.IGNORECASE)
+_PROCESSING_QUERY_RE = re.compile(r"\bprocess(?:ing)?\b", re.IGNORECASE)
+_PDPL_QUERY_RE = re.compile(
+    r"\b(pdpl|personal\s+data\s+protection|ksa|saudi)\b",
+    re.IGNORECASE,
+)
+_OBLIGATION_QUERY_RE = re.compile(
+    r"\b(?:how|what|when)\s+must\b|\bshall\b",
+    re.IGNORECASE,
+)
+_SUMMARY_STOPWORDS = {
+    "about",
+    "after",
+    "also",
+    "and",
+    "any",
+    "are",
+    "brief",
+    "briefly",
+    "but",
+    "cite",
+    "for",
+    "from",
+    "how",
+    "in",
+    "into",
+    "is",
+    "it",
+    "its",
+    "must",
+    "not",
+    "of",
+    "on",
+    "or",
+    "required",
+    "short",
+    "should",
+    "summarize",
+    "summary",
+    "the",
+    "their",
+    "this",
+    "to",
+    "under",
+    "what",
+    "when",
+    "where",
+    "which",
+    "with",
+    "without",
+}
+_ARTICLE_REF_RE = re.compile(r"\b(?:article|art\.?|section|sec\.?)\s+(\d+)\b", re.IGNORECASE)
+
+
+def _is_summary_query(text: str) -> bool:
+    return bool(_SUMMARY_CUE_RE.search(text or ""))
+
+
+def _is_obligation_query(text: str) -> bool:
+    return bool(_OBLIGATION_QUERY_RE.search(text or ""))
+
+
+def _is_consent_summary_query(text: str, nlu: NLUResult) -> bool:
+    if not _is_summary_query(text):
+        return False
+    if not _CONSENT_QUERY_RE.search(text or ""):
+        return False
+    if not _PROCESSING_QUERY_RE.search(text or ""):
+        return False
+    if _PDPL_QUERY_RE.search(text or ""):
+        return True
+    return (nlu.jurisdiction or "").upper() == "KSA"
+
+
+def _summary_mentions_exceptions(text: str) -> bool:
+    return bool(_SUMMARY_EXCEPTION_RE.search(text or ""))
+
+
+def _query_terms(text: str) -> List[str]:
+    tokens = re.findall(r"[a-z0-9]+", (text or "").lower())
+    return [t for t in tokens if len(t) > 2 and t not in _SUMMARY_STOPWORDS]
+
+
+def _filter_relevant_chunks(
+    query: str,
+    chunks: List["RAGChunk"],
+    max_chunks: int,
+) -> List["RAGChunk"]:
+    if not chunks:
+        return []
+    terms = _query_terms(query)
+    if not terms:
+        return chunks[:max_chunks]
+
+    scored = []
+    for idx, chunk in enumerate(chunks):
+        text = (chunk.text or "").lower()
+        score = sum(1 for term in terms if term in text)
+        scored.append((score, idx, chunk))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    if scored[0][0] == 0:
+        return chunks[:max_chunks]
+    return [item[2] for item in scored[:max_chunks]]
+
+
+def _retrieve_specific_articles(
+    query: str,
+    nlu: NLUResult,
+    max_chunks: int,
+    law_statuses: List[ReasonerStatus],
+    article_numbers: List[str],
+    approved_law_iris: Optional[List[str]] = None,
+) -> RAGRetrievalResponse:
+    if not article_numbers:
+        return RAGRetrievalResponse(chunks=[])
+
+    original_article = nlu.constraints.get("article_number")
+    chunks: List[RAGChunk] = []
+    seen: set[str] = set()
+
+    try:
+        for article_number in article_numbers:
+            nlu.constraints["article_number"] = article_number
+            resp = call_rag(
+                query=query,
+                nlu=nlu,
+                max_chunks=max_chunks,
+                law_statuses=law_statuses,
+                approved_law_iris=approved_law_iris,
+            )
+            for chunk in resp.chunks:
+                if not isinstance(chunk, RAGChunk):
+                    if isinstance(chunk, str):
+                        key = chunk
+                    else:
+                        key = str(chunk)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    continue
+                key = chunk.id or f"{chunk.provenance.law_iri}#art-{chunk.provenance.article_number}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                chunks.append(chunk)
+    finally:
+        if original_article is None:
+            nlu.constraints.pop("article_number", None)
+        else:
+            nlu.constraints["article_number"] = original_article
+
+    return RAGRetrievalResponse(chunks=chunks)
+
+
+def _run_sparql_grounding(
+    nlu_result: NLUResult,
+    all_statuses: List[ReasonerStatus],
+) -> tuple:
+    """
+    Execute SPARQL candidate query and intersect with live reasoner statuses.
+
+    Returns ``(approved_law_iris, sparql_query_str, sparql_bindings, excluded_iris, approved_article_numbers)``.
+
+    Semantics of ``approved_law_iris``:
+    - ``None``  — grounding disabled (GATEWAY_SPARQL_GROUNDING=false); caller proceeds without filtering.
+    - ``[]``    — grounding succeeded but zero Active laws found; caller hard-blocks.
+    - ``[...]`` — non-empty approved set; caller passes to RAG as ``law_iris``.
+
+    Only IRIs whose live reasoner status is exactly ``Active`` are approved.
+    Any IRI missing from the reasoner map, or classified Unknown/Superseded/Deprecated,
+    is excluded.  When grounding is enabled and the SPARQL call fails the gateway
+    raises HTTP 502 (fail-closed).
+    """
+    if not GATEWAY_SPARQL_GROUNDING:
+        return None, None, [], [], []
+
+    try:
+        sparql_query_str = build_candidate_query(nlu_result)
+        raw_bindings = execute_sparql(sparql_query_str)
+        parsed = parse_sparql_result(raw_bindings)
+
+        status_map: Dict[str, str] = {s.law_iri: s.status for s in all_statuses}
+        approved: List[str] = []
+        excluded: List[str] = []
+
+        for iri in parsed["approved_law_iris"]:
+            if status_map.get(iri) == "Active":
+                approved.append(iri)
+            else:
+                excluded.append(iri)
+
+        approved_article_numbers: List[str] = parsed.get("approved_article_numbers") or []
+
+        logger.info(
+            "SPARQL grounding: %d candidates, %d approved, %d excluded",
+            len(parsed["approved_law_iris"]),
+            len(approved),
+            len(excluded),
+        )
+        return approved, sparql_query_str, raw_bindings, excluded, approved_article_numbers
+
+    except SPARQLError as exc:
+        if GATEWAY_SPARQL_GROUNDING:
+            raise HTTPException(
+                status_code=502,
+                detail=f"SPARQL grounding is mandatory but failed: {exc}",
+            ) from exc
+        logger.warning("SPARQL grounding failed, proceeding without: %s", exc)
+        return None, None, [], [], []
+
+
+_COMPARISON_LEGAL_REF_RE = re.compile(
+    r"\b(?P<label>hitech|hipaa|gdpr|pdpl|ksa|eu)\b.{0,80}?"
+    r"\b(?:article|section|sec\.?)\s+(?P<num>\d+(?:\([A-Za-z0-9]+\))?)\b",
+    re.IGNORECASE,
+)
+_COMPARISON_ARTICLE_REF_RE = re.compile(
+    r"\b(?:article|section|sec\.?)\s+(?P<num>\d+(?:\([A-Za-z0-9]+\))?)\b",
+    re.IGNORECASE,
+)
+
+
+def _label_to_jurisdiction(label: str) -> Optional[str]:
+    normalized = label.lower()
+    if normalized in {"hitech", "hipaa"}:
+        return "US_HIPAA"
+    if normalized in {"gdpr", "eu"}:
+        return "EU"
+    if normalized in {"pdpl", "ksa"}:
+        return "KSA"
+    return None
+
+
+def _comparison_article_numbers_by_jurisdiction(
+    text: str,
+    jurisdictions: List[str],
+) -> Dict[str, str]:
+    """
+    Extract jurisdiction-specific article/section numbers from comparison queries.
+
+    Example: "HITECH Section 13402 and GDPR Article 33" maps to
+    {"US_HIPAA": "13402", "EU": "33"} so each SPARQL query is scoped to the
+    article belonging to its own jurisdiction.
+    """
+    by_jurisdiction: Dict[str, str] = {}
+    for match in _COMPARISON_LEGAL_REF_RE.finditer(text):
+        jurisdiction = _label_to_jurisdiction(match.group("label"))
+        article_number = match.group("num")
+        if jurisdiction and jurisdiction not in by_jurisdiction:
+            by_jurisdiction[jurisdiction] = article_number
+
+    if by_jurisdiction:
+        return by_jurisdiction
+
+    ordered_numbers = [m.group("num") for m in _COMPARISON_ARTICLE_REF_RE.finditer(text)]
+    for jurisdiction, article_number in zip(jurisdictions, ordered_numbers):
+        by_jurisdiction[jurisdiction] = article_number
+    return by_jurisdiction
+
+
+def _nlu_for_comparison_jurisdiction(
+    nlu_result: NLUResult,
+    jurisdiction: str,
+    article_by_jurisdiction: Dict[str, str],
+) -> NLUResult:
+    constraints = dict(nlu_result.constraints or {})
+    if jurisdiction in article_by_jurisdiction:
+        constraints["article_number"] = article_by_jurisdiction[jurisdiction]
+    else:
+        constraints.pop("article_number", None)
+    return nlu_result.model_copy(
+        update={"jurisdiction": jurisdiction, "constraints": constraints}
+    )
+
+
+def _run_comparison_retrieval(
+    req: GatewayQueryRequest,
+    nlu_result: NLUResult,
+    all_statuses: List[ReasonerStatus],
+) -> tuple[RAGRetrievalResponse, Optional[List[str]], Optional[str], List[str], List[dict]]:
+    """
+    For compare_jurisdictions intent: run SPARQL grounding + RAG per jurisdiction and merge.
+
+    Returns (merged_rag_response, merged_approved_iris, sparql_query_str,
+    excluded_iris, grouped_sparql_bindings).
+    """
+    secondary = nlu_result.secondary_jurisdiction or ""
+    jurisdictions = [j for j in [nlu_result.jurisdiction, secondary] if j]
+    article_by_jurisdiction = _comparison_article_numbers_by_jurisdiction(
+        req.text,
+        jurisdictions,
+    )
+    primary_nlu = _nlu_for_comparison_jurisdiction(
+        nlu_result,
+        nlu_result.jurisdiction or "",
+        article_by_jurisdiction,
+    )
+    secondary_nlu = _nlu_for_comparison_jurisdiction(
+        nlu_result,
+        secondary,
+        article_by_jurisdiction,
+    )
+
+    primary_approved, primary_sparql, primary_bindings, primary_excluded, _ = (
+        _run_sparql_grounding(primary_nlu, all_statuses)
+    )
+    secondary_approved, secondary_sparql, secondary_bindings, secondary_excluded, _ = (
+        _run_sparql_grounding(secondary_nlu, all_statuses)
+    )
+
+    sparql_parts = [q for q in (primary_sparql, secondary_sparql) if q]
+    sparql_str = "\n\n# --- comparison jurisdiction query ---\n\n".join(sparql_parts) or None
+    grouped_bindings: List[dict] = [
+        {
+            "jurisdiction": nlu_result.jurisdiction,
+            "bindings": primary_bindings,
+        },
+        {
+            "jurisdiction": secondary,
+            "bindings": secondary_bindings,
+        },
+    ]
+
+    merged_approved: Optional[List[str]] = None
+    if primary_approved is not None or secondary_approved is not None:
+        seen: set[str] = set()
+        merged_approved = []
+        for iri in (primary_approved or []) + (secondary_approved or []):
+            if iri not in seen:
+                seen.add(iri)
+                merged_approved.append(iri)
+
+    merged_excluded: List[str] = []
+    seen_ex: set[str] = set()
+    for iri in primary_excluded + secondary_excluded:
+        if iri not in seen_ex:
+            seen_ex.add(iri)
+            merged_excluded.append(iri)
+
+    max_per_jurisdiction = max(req.max_chunks // 2, 3)
+    # Guard: [] means grounding found no Active laws — don't fall through to unfiltered RAG.
+    primary_rag = (
+        RAGRetrievalResponse(chunks=[])
+        if primary_approved is not None and not primary_approved
+        else call_rag(
+            query=req.text,
+            nlu=primary_nlu,
+            max_chunks=max_per_jurisdiction,
+            law_statuses=all_statuses,
+            approved_law_iris=primary_approved,
+        )
+    )
+    secondary_rag = (
+        RAGRetrievalResponse(chunks=[])
+        if secondary_approved is not None and not secondary_approved
+        else call_rag(
+            query=req.text,
+            nlu=secondary_nlu,
+            max_chunks=max_per_jurisdiction,
+            law_statuses=all_statuses,
+            approved_law_iris=secondary_approved,
+        )
+    )
+
+    return (
+        RAGRetrievalResponse(chunks=primary_rag.chunks + secondary_rag.chunks),
+        merged_approved,
+        sparql_str,
+        merged_excluded,
+        grouped_bindings,
+    )
+
+
+def call_nlu(req: GatewayQueryRequest) -> NLUResult:
+    payload = NLURequest(text=req.text, language=req.language).model_dump()
+    try:
+        resp = httpx.post(
+            f"{NLU_URL.rstrip('/')}/parse",
+            json=payload,
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover - network-specific
+        _handle_httpx_error(exc, "NLU")
+    if resp.status_code != 200:
+        raise HTTPException(502, f"NLU service error: {resp.text}")
+    return NLUResult.model_validate(resp.json())
+
+
+def call_reasoner() -> List[ReasonerStatus]:
+    try:
+        resp = httpx.get(
+            f"{REASONER_URL.rstrip('/')}/statuses",
+            params={"force_refresh": False},
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover
+        _handle_httpx_error(exc, "Reasoner")
+    if resp.status_code != 200:
+        raise HTTPException(502, f"Reasoner service error: {resp.text}")
+    data = resp.json()
+    statuses = [ReasonerStatus.model_validate(s) for s in data.get("statuses", [])]
+    return statuses
+
+
+def call_rag(
+    query: str,
+    nlu: NLUResult,
+    max_chunks: int,
+    law_statuses: Optional[List[ReasonerStatus]] = None,
+    approved_law_iris: Optional[List[str]] = None,
+) -> RAGRetrievalResponse:
+    topic = nlu.topic or "UnknownTopic"
+    jurisdiction = nlu.jurisdiction
+    constraints = nlu.constraints or {}
+    raw_article_number = constraints.get("article_number")
+    article_number = (
+        raw_article_number.strip()
+        if isinstance(raw_article_number, str) and raw_article_number.strip()
+        else None
+    )
+    if nlu.intent == "article_lookup":
+        max_chunks = min(max_chunks, 3)
+    else:
+        max_chunks = max(max_chunks, 5)
+
+    # Precedence: SPARQL-approved set > keyword-resolved IRIs > no filter
+    if approved_law_iris is not None:
+        law_iris = approved_law_iris if approved_law_iris else None
+    elif nlu.intent == "article_lookup" or article_number:
+        law_iris = resolve_law_iris_from_query(query, jurisdiction)
+    else:
+        law_iris = None
+
+    req = RAGRetrievalRequest(
+        query=query,
+        topic=topic,
+        jurisdiction=jurisdiction,
+        law_iris=law_iris,
+        article_number=article_number,
+        law_statuses=law_statuses or [],
+        max_chunks=max_chunks,
+    )
+    try:
+        resp = httpx.post(
+            f"{RAG_URL.rstrip('/')}/retrieve",
+            json=req.model_dump(mode="json"),
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover
+        _handle_httpx_error(exc, "RAG")
+    if resp.status_code != 200:
+        raise HTTPException(502, f"RAG service error: {resp.text}")
+    return RAGRetrievalResponse.model_validate(resp.json())
+
+
+def call_llm(
+    user_query: str,
+    nlu: NLUResult,
+    chunks: RAGRetrievalResponse,
+    law_statuses: List[ReasonerStatus],
+    timeout_seconds: Optional[float] = None,
+) -> LLMResponse:
+    if not chunks.chunks:
+        return LLMResponse(
+            answer="No supporting context available for this query; cannot answer.",
+            citations=[],
+        )
+    req = LLMRequest(
+        user_query=user_query,
+        topic=nlu.topic,
+        jurisdiction=nlu.jurisdiction,
+        risk=nlu.risk,
+        context_chunks=chunks.chunks,
+        law_statuses=law_statuses,
+        secondary_jurisdiction=nlu.secondary_jurisdiction,
+    )
+    try:
+        resp = httpx.post(
+            f"{LLM_URL.rstrip('/')}/generate",
+            json=req.model_dump(mode="json"),
+            timeout=timeout_seconds or GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover
+        _handle_httpx_error(exc, "LLM")
+    if resp.status_code != 200:
+        raise HTTPException(502, f"LLM service error: {resp.text}")
+    return LLMResponse.model_validate(resp.json())
+
+
+def _extractive_summary(chunks: List[RAGChunk]) -> LLMResponse:
+    """
+    Deterministic 1-2 sentence extractive summary from the top chunk.
+    """
+
+    top = chunks[0]
+    if not isinstance(top, RAGChunk):
+        return LLMResponse(
+            answer=(
+                str(top).strip()
+                if str(top).strip()
+                else "No article content was found for the requested reference."
+            ),
+            citations=[],
+            validity="valid",
+            raw_model_info={"mode": "extractive_summary"},
+        )
+    text = (top.text or "").strip()
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    summary = " ".join(sentences[:2]).strip()
+    citations: List[str] = []
+    iri = top.provenance.law_iri
+    if top.provenance.article_number:
+        iri = f"{iri}#art-{top.provenance.article_number}"
+    if iri:
+        citations.append(iri)
+    return LLMResponse(
+        answer=summary or text,
+        citations=citations,
+        validity="valid",
+        raw_model_info={"mode": "extractive_summary"},
+    )
+
+
+def _is_subchunk(chunk: RAGChunk) -> bool:
+    if not isinstance(chunk, RAGChunk):
+        return False
+    cid = (chunk.id or "").lower()
+    return "#p-" in cid
+
+
+def _article_citation(chunk: RAGChunk) -> str:
+    if not isinstance(chunk, RAGChunk):
+        text = str(chunk or "")
+        if "#p-" in text:
+            return text.split("#p-", 1)[0]
+        if "#art-" in text:
+            return text
+        return text
+    iri = chunk.provenance.law_iri
+    if chunk.provenance.article_number:
+        return f"{iri}#art-{chunk.provenance.article_number}"
+    return iri
+
+
+def _normalize_citation(citation: str) -> str:
+    """
+    Normalize chunk-level IRIs so citation filtering is robust across subchunk IDs.
+    """
+
+    if not citation:
+        return ""
+    base = citation.split("#p-", 1)[0]
+    if "#art-" not in base and "#" not in base:
+        return base
+    return base
+
+
+def _extract_article_numbers(query: str) -> List[str]:
+    return [m.group(1) for m in _ARTICLE_REF_RE.finditer(query or "")]
+
+
+def _tokenize_for_citation(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", (text or "").lower())
+        if len(tok) > 2
+    }
+
+
+def _rerank_citations_by_query_and_answer(
+    chunks: List[RAGChunk],
+    query: str,
+    answer: str,
+    candidate_citations: List[str],
+    max_citations: int,
+) -> List[str]:
+    """
+    Re-rank candidate citations by overlap with the query and answer text.
+
+    This prevents unrelated candidate citations from leaking into the final
+    response when the LLM emits extra law links.
+    """
+
+    if max_citations <= 0:
+        return []
+
+    if not candidate_citations:
+        candidate_citations = _candidate_citations_for_chunks(chunks)
+    if not candidate_citations:
+        return []
+
+    candidate_set = set(candidate_citations)
+    query_tokens = _tokenize_for_citation(query)
+    answer_tokens = _tokenize_for_citation(answer)
+    cited_articles = set(_extract_article_numbers(query))
+
+    scores: dict[str, float] = {}
+    first_seen: dict[str, int] = {}
+    for idx, chunk in enumerate(chunks):
+        if not isinstance(chunk, RAGChunk):
+            continue
+        citation = _article_citation(chunk)
+        if citation not in candidate_set:
+            continue
+
+        if citation not in first_seen:
+            first_seen[citation] = idx
+
+        chunk_tokens = _tokenize_for_citation(chunk.text or "")
+        score = 0.0
+        if query_tokens:
+            score += len(query_tokens.intersection(chunk_tokens))
+        if answer_tokens:
+            score += 2.0 * len(answer_tokens.intersection(chunk_tokens))
+
+        if str(chunk.provenance.article_number) in cited_articles:
+            score += 2.0
+
+        scores[citation] = max(scores.get(citation, 0.0), score)
+
+    ranked = sorted(
+        [c for c in candidate_citations if c in scores],
+        key=lambda cit: (-scores.get(cit, 0.0), first_seen.get(cit, 10**9)),
+    )
+
+    if not ranked:
+        # Keep deterministic retrieval order if scoring is not possible.
+        return [c for c in candidate_citations if c in candidate_set][:max_citations]
+
+    if all(scores.get(cit, 0.0) <= 0.0 for cit in ranked):
+        return [c for c in candidate_citations if c in candidate_set][:max_citations]
+
+    unique: List[str] = []
+    for cit in ranked:
+        if cit not in unique:
+            unique.append(cit)
+        if len(unique) >= max_citations:
+            break
+    return unique
+
+
+def _candidate_citations_for_chunks(chunks: List[RAGChunk]) -> List[str]:
+    """
+    Build a stable set of candidate citation IRIs from retrieved chunks.
+    """
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(citation: str) -> None:
+        if not citation or citation in seen:
+            return
+        seen.add(citation)
+        candidates.append(citation)
+
+    for chunk in chunks:
+        if not isinstance(chunk, RAGChunk):
+            fallback = _article_citation(chunk)
+            if fallback:
+                if "#p-" in fallback:
+                    fallback = fallback.split("#p-", 1)[0]
+                _add(fallback)
+            continue
+
+        prov = chunk.provenance
+        if not prov.law_iri:
+            continue
+        if prov.article_number:
+            _add(f"{prov.law_iri}#art-{prov.article_number}")
+        elif prov.law_iri not in seen:
+            _add(prov.law_iri)
+    return candidates
+
+
+def _enforce_citation_scope(
+    chunks: List[RAGChunk],
+    llm_response: LLMResponse,
+    query: str,
+    max_citations: int = 3,
+) -> LLMResponse:
+    """
+    Keep only citations that are grounded in the actual retrieved chunks.
+
+    This prevents citation drift when the LLM adds unrelated links.
+    """
+
+    candidate_set = set(_candidate_citations_for_chunks(chunks))
+    if not candidate_set:
+        return llm_response
+
+    filtered = []
+    for citation in llm_response.citations:
+        normalized = _normalize_citation(citation)
+        if not normalized:
+            continue
+        if normalized in candidate_set and normalized not in filtered:
+            filtered.append(normalized)
+        if len(filtered) >= max_citations:
+            break
+
+    if not filtered and chunks:
+        fallback = _candidate_citations_for_chunks(chunks)[:max_citations]
+        filtered = fallback
+
+    filtered = _rerank_citations_by_query_and_answer(
+        chunks=chunks,
+        query=query,
+        answer=llm_response.answer,
+        candidate_citations=filtered,
+        max_citations=max_citations,
+    )
+
+    payload = (
+        llm_response.model_dump()
+        if hasattr(llm_response, "model_dump")
+        else llm_response.dict()
+    )
+    payload["citations"] = filtered
+    try:
+        return LLMResponse(**payload)
+    except Exception:
+        return llm_response
+
+
+def _dedupe_by_article(chunks: List[RAGChunk]) -> List[RAGChunk]:
+    seen: set[tuple[str, str]] = set()
+    result: List[RAGChunk] = []
+    for chunk in chunks:
+        if not isinstance(chunk, RAGChunk):
+            continue
+        key = (
+            chunk.provenance.law_iri,
+            chunk.provenance.article_number or "",
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(chunk)
+    return result
+
+
+def _brief_about_answer(text: str, max_words: int = 48) -> str:
+    cleaned = _clean_legal_text_for_display(text)
+    if not cleaned:
+        return "No article content was found for the requested reference."
+    first_sentence = re.split(r"(?<=[.!?])\s+", cleaned, maxsplit=1)[0].strip()
+    candidate = first_sentence if first_sentence else cleaned
+    words = candidate.split()
+    if len(words) <= max_words:
+        return candidate
+    return " ".join(words[:max_words]).rstrip(" ,;:") + "..."
+
+
+def _clean_legal_text_for_display(text: str) -> str:
+    """
+    Light OCR cleanup for legal text before displaying or prompting.
+
+    This keeps the extracted legal wording intact while removing page headers,
+    broken line hyphenation, and spaced-out all-caps OCR artifacts.
+    """
+
+    cleaned = text or ""
+    cleaned = re.sub(r"\bH\.\s*R\.\s*\d+\s*[—-]\s*\d+\b", " ", cleaned)
+    cleaned = re.sub(r"\bPUBLIC LAW\s+\d+[^\n]{0,80}\b", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"([A-Za-z])-\s+([A-Za-z])", r"\1\2", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    def join_spaced_caps(match: re.Match[str]) -> str:
+        return match.group(0).replace(" ", "")
+
+    cleaned = re.sub(r"\b(?:[A-Z]\s+){1,8}[A-Z]\b", join_spaced_caps, cleaned)
+    cleaned = re.sub(r"\b([A-Z])\s+([A-Z]{2,})\b", r"\1\2", cleaned)
+    cleaned = re.sub(r"\b(out)of-date\b", r"\1-of-date", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+([,.;:)])", r"\1", cleaned)
+    cleaned = re.sub(r"([(])\s+", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def _article_lookup_needs_raw_text(user_query: str) -> bool:
+    return bool(_ARTICLE_FULL_TEXT_RE.search(user_query or ""))
+
+
+def _use_deterministic_article_lookup(user_query: str) -> bool:
+    return _article_lookup_needs_raw_text(user_query) or bool(
+        _ARTICLE_ABOUT_RE.search(user_query or "")
+    )
+
+
+def _clean_chunks_for_answer(chunks: RAGRetrievalResponse) -> RAGRetrievalResponse:
+    cleaned_chunks: List[RAGChunk] = []
+    for chunk in chunks.chunks:
+        if not isinstance(chunk, RAGChunk):
+            continue
+        payload = chunk.model_dump(mode="json")
+        payload["text"] = _clean_legal_text_for_display(chunk.text)
+        cleaned_chunks.append(RAGChunk.model_validate(payload))
+    return RAGRetrievalResponse(chunks=cleaned_chunks)
+
+
+def _build_article_lookup_response(user_query: str, chunks: List[RAGChunk]) -> LLMResponse:
+    if not chunks:
+        return LLMResponse(
+            answer="No article content was found for the requested reference.",
+            citations=[],
+            validity="valid",
+            raw_model_info={"mode": "article_lookup"},
+        )
+
+    # Prefer full article chunks over paragraph subchunks whenever present.
+    full_article_chunks = [c for c in chunks if isinstance(c, RAGChunk) and not _is_subchunk(c)]
+    preferred = full_article_chunks if full_article_chunks else chunks
+    unique_articles = _dedupe_by_article(preferred)
+
+    citations: List[str] = []
+    for chunk in unique_articles:
+        iri = _article_citation(chunk)
+        if iri not in citations:
+            citations.append(iri)
+
+    if _ARTICLE_ABOUT_RE.search(user_query or ""):
+        top = unique_articles[0]
+        answer_text = _brief_about_answer(top.text)
+        return LLMResponse(
+            answer=answer_text,
+            citations=citations[:1],
+            validity="valid",
+            raw_model_info={"mode": "article_lookup_about"},
+        )
+
+    answer_blocks: List[str] = []
+    for chunk in unique_articles:
+        text = _clean_legal_text_for_display(chunk.text)
+        if text:
+            answer_blocks.append(text)
+    answer_text = "\n\n".join(answer_blocks).strip()
+    return LLMResponse(
+        answer=answer_text or "No article content was found for the requested reference.",
+        citations=citations,
+        validity="valid",
+        raw_model_info={"mode": "article_lookup"},
+    )
+
+
+def _build_article_explanation_fallback_response(
+    user_query: str,
+    chunks: List[RAGChunk],
+    error_detail: Optional[str] = None,
+) -> LLMResponse:
+    """Concise extractive fallback when article explanation LLM generation fails."""
+
+    if not chunks:
+        return LLMResponse(
+            answer="No supporting context available for this query; cannot answer.",
+            citations=[],
+            validity="tentative",
+            raw_model_info={"mode": "article_lookup_explanation_fallback"},
+        )
+
+    full_article_chunks = [c for c in chunks if isinstance(c, RAGChunk) and not _is_subchunk(c)]
+    preferred = full_article_chunks if full_article_chunks else chunks
+    unique_articles = _dedupe_by_article(preferred)
+    citations: List[str] = []
+    for chunk in unique_articles:
+        iri = _article_citation(chunk)
+        if iri not in citations:
+            citations.append(iri)
+
+    text = _clean_legal_text_for_display(" ".join(c.text or "" for c in unique_articles))
+    if not text:
+        return LLMResponse(
+            answer="No article content was found for the requested reference.",
+            citations=citations,
+            validity="tentative",
+            raw_model_info={"mode": "article_lookup_explanation_fallback"},
+        )
+
+    lower_query = (user_query or "").lower()
+    lower_text = text.lower()
+    if (
+        "unsecured protected health information" in lower_query
+        and "unsecured protected health information" in lower_text
+    ):
+        bullets: List[str] = [
+            "It means protected health information that is not secured through a technology or methodology specified by the Secretary's guidance.",
+            "The practical standard is whether the information has been rendered unusable, unreadable, or indecipherable to unauthorized individuals.",
+            "This definition matters because Section 13402 breach-notification duties apply to breaches of unsecured protected health information.",
+        ]
+        if "not secured through the use of a technology or methodology" in lower_text:
+            bullets[0] = (
+                "It means protected health information that is not secured through a technology or methodology specified by the Secretary's guidance."
+            )
+        if "unusable" in lower_text and "unreadable" in lower_text and "indecipherable" in lower_text:
+            bullets[1] = (
+                "If timely guidance is not issued, unsecured PHI means PHI not protected by a technology standard that renders it unusable, unreadable, or indecipherable to unauthorized individuals."
+            )
+        if "60 days after the date of the enactment" in lower_text or "annually update" in lower_text:
+            bullets.append(
+                "The Secretary must issue and update guidance on technologies and methodologies that secure PHI."
+            )
+
+        if bullets:
+            article = unique_articles[0].provenance.article_number or "the cited section"
+            return LLMResponse(
+                answer=f"Section {article} says about unsecured protected health information:\n"
+                + "\n".join(f"- {bullet}" for bullet in bullets),
+                citations=citations[:1],
+                validity="tentative",
+                raw_model_info={
+                    "mode": "article_lookup_explanation_fallback",
+                    "fallback_reason": error_detail or "LLM explanation unavailable",
+                },
+            )
+
+    if (
+        ("secretary" in lower_query or "hhs" in lower_query)
+        and "notice" in lower_query
+        and "breach" in lower_text
+    ):
+        article = unique_articles[0].provenance.article_number or "the cited section"
+        return LLMResponse(
+            answer=(
+                f"Yes. Section {article} requires notice to the Secretary of HHS:\n"
+                "- Covered entities must notify the Secretary of breaches of unsecured protected health information.\n"
+                "- If the breach involves 500 or more individuals, notice to the Secretary must be provided immediately.\n"
+                "- If the breach involves fewer than 500 individuals, the covered entity may maintain a breach log and submit it annually to the Secretary."
+            ),
+            citations=citations[:1],
+            validity="tentative",
+            raw_model_info={
+                "mode": "article_lookup_explanation_fallback",
+                "fallback_reason": error_detail or "LLM explanation unavailable",
+            },
+        )
+
+    if "breach" in lower_query and "notification" in lower_query and "notify each individual" in lower_text:
+        bullets: List[str] = []
+        if "notify each individual" in lower_text:
+            bullets.append(
+                "Covered entities must notify each affected individual when unsecured protected health information is breached or reasonably believed to have been accessed, acquired, or disclosed."
+            )
+        if "business associate" in lower_text and "notify the covered entity" in lower_text:
+            bullets.append(
+                "Business associates must notify the covered entity after discovering a breach and identify affected or reasonably believed affected individuals."
+            )
+        if "60 calendar days" in lower_text:
+            bullets.append(
+                "Notifications must be made without unreasonable delay and no later than 60 calendar days after discovery, subject to law-enforcement delay rules."
+            )
+        if "prominent media outlets" in lower_text or "500 or more" in lower_text:
+            bullets.append(
+                "Large breaches can require notice to prominent media outlets and immediate notice to the Secretary; smaller breaches may be logged and submitted annually."
+            )
+        if "written notification" in lower_text or "electronic mail" in lower_text:
+            bullets.append(
+                "Individual notice is generally written by first-class mail or, if preferred, email, with substitute notice when contact information is insufficient."
+            )
+        if "brief description of what happened" in lower_text:
+            bullets.append(
+                "The notice should describe what happened, the types of information involved, protective steps for individuals, mitigation actions, and contact procedures."
+            )
+
+        if bullets:
+            article = unique_articles[0].provenance.article_number or "the cited section"
+            return LLMResponse(
+                answer=f"Section {article} requires:\n"
+                + "\n".join(f"- {bullet}" for bullet in bullets),
+                citations=citations[:1],
+                validity="tentative",
+                raw_model_info={
+                    "mode": "article_lookup_explanation_fallback",
+                    "fallback_reason": error_detail or "LLM explanation unavailable",
+                },
+            )
+
+    query_terms = set(_query_terms(user_query))
+    legal_terms = {
+        "shall",
+        "must",
+        "required",
+        "requires",
+        "notify",
+        "notice",
+        "notification",
+        "breach",
+        "individual",
+        "secretary",
+        "media",
+        "deadline",
+        "delay",
+        "include",
+    }
+    wanted_terms = query_terms | legal_terms
+    sentences = [
+        s.strip()
+        for s in re.split(r"(?<=[.!?])\s+", text)
+        if len(s.strip()) > 20
+    ]
+    scored: List[tuple[int, int, str]] = []
+    for idx, sentence in enumerate(sentences):
+        sentence_terms = set(re.findall(r"[a-z0-9]+", sentence.lower()))
+        score = len(sentence_terms & wanted_terms)
+        if "shall" in sentence_terms or "must" in sentence_terms:
+            score += 2
+        scored.append((score, idx, sentence))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    selected = sorted(scored[:6], key=lambda item: item[1])
+    if not selected:
+        selected = [(0, idx, sentence) for idx, sentence in enumerate(sentences[:4])]
+
+    bullets: List[str] = []
+    for _, _, sentence in selected:
+        compact = re.sub(r"\s+", " ", sentence).strip()
+        words = compact.split()
+        if len(words) > 44:
+            compact = " ".join(words[:44]).rstrip(" ,;:") + "..."
+        if compact and compact not in bullets:
+            bullets.append(compact)
+
+    article = unique_articles[0].provenance.article_number or "the cited section"
+    answer = f"Section {article} requires:\n" + "\n".join(
+        f"- {bullet}" for bullet in bullets[:6]
+    )
+    return LLMResponse(
+        answer=answer,
+        citations=citations[:1],
+        validity="tentative",
+        raw_model_info={
+            "mode": "article_lookup_explanation_fallback",
+            "fallback_reason": error_detail or "LLM explanation unavailable",
+        },
+    )
+
+
+def _generate_article_explanation_response(
+    user_query: str,
+    nlu: NLUResult,
+    rag_response: RAGRetrievalResponse,
+    law_statuses: List[ReasonerStatus],
+) -> LLMResponse:
+    answer_context = _clean_chunks_for_answer(rag_response)
+    try:
+        return call_llm(
+            user_query=user_query,
+            nlu=nlu,
+            chunks=answer_context,
+            law_statuses=law_statuses,
+            timeout_seconds=GATEWAY_ARTICLE_EXPLANATION_TIMEOUT_SECONDS,
+        )
+    except HTTPException as exc:
+        return _build_article_explanation_fallback_response(
+            user_query=user_query,
+            chunks=rag_response.chunks,
+            error_detail=str(exc.detail),
+        )
+
+
+def _rerank_chunks_with_llm(
+    query: str,
+    chunks: List[RAGChunk],
+    max_keep: int = 3,
+) -> List[RAGChunk]:
+    if len(chunks) <= 1:
+        return chunks
+
+    max_keep = max(1, max_keep)
+    candidates = chunks[: max(5, max_keep)]
+    payload = {
+        "query": query,
+        "chunks": [c.model_dump(mode="json") for c in candidates],
+    }
+    try:
+        resp = httpx.post(
+            f"{LLM_URL.rstrip('/')}/rerank",
+            json=payload,
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        return _filter_relevant_chunks(query, candidates, max_keep)
+
+    if resp.status_code != 200:
+        return _filter_relevant_chunks(query, candidates, max_keep)
+
+    data = resp.json()
+    scores_raw = data.get("scores", [])
+    scores: Dict[str, int] = {}
+    for item in scores_raw:
+        if not isinstance(item, dict):
+            continue
+        cid = item.get("id")
+        score = item.get("score")
+        if isinstance(cid, str) and isinstance(score, int):
+            scores[cid] = score
+
+    if not scores:
+        return _filter_relevant_chunks(query, candidates, max_keep)
+
+    ranked = sorted(
+        enumerate(candidates),
+        key=lambda item: (-scores.get(item[1].id, 0), item[0]),
+    )
+    if not ranked:
+        return candidates[:max_keep]
+    return [item[1] for item in ranked[:max_keep]]
+
+
+def _filter_statuses_for_citations(
+    all_statuses: List[ReasonerStatus],
+    citations: List[str],
+) -> List[ReasonerStatus]:
+    by_iri: Dict[str, ReasonerStatus] = {s.law_iri: s for s in all_statuses}
+    result: List[ReasonerStatus] = []
+    for iri in citations:
+        base = iri.split("#")[0] if "#" in iri else iri
+        status = by_iri.get(iri) or by_iri.get(base)
+        if status:
+            result.append(status)
+    return result
+
+
+def call_validator(
+    user_query: str,
+    nlu: NLUResult,
+    llm_resp: LLMResponse,
+    law_statuses: List[ReasonerStatus],
+    approved_iris: Optional[List[str]] = None,
+) -> ValidationResult:
+    req = ValidationRequest(
+        user_query=user_query,
+        nlu_result=nlu,
+        llm_response=llm_resp,
+        law_statuses=law_statuses,
+        approved_iris=approved_iris,
+    )
+    try:
+        resp = httpx.post(
+            f"{VALIDATOR_URL.rstrip('/')}/validate",
+            json=req.model_dump(mode="json"),
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover
+        _handle_httpx_error(exc, "Validator")
+    if resp.status_code != 200:
+        raise HTTPException(502, f"Validator service error: {resp.text}")
+    return ValidationResult.model_validate(resp.json())
+
+
+def call_audit(
+    user_query: str,
+    llm_resp: LLMResponse,
+    validation: ValidationResult,
+    nlu_result: Optional[NLUResult] = None,
+    sparql_query: Optional[str] = None,
+    sparql_result: Optional[List] = None,
+    approved_iris: Optional[List[str]] = None,
+    excluded_iris: Optional[List[str]] = None,
+    retrieved_chunks: Optional[List[RAGChunk]] = None,
+    stage_timings_ms: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    law_iris = llm_resp.citations
+
+    payload: Dict[str, Any] = {
+        "user_query": user_query,
+        "sparql_query": sparql_query,
+        "sparql_result": {"bindings": sparql_result} if sparql_result else None,
+        "law_iris": law_iris,
+        "llm_response": llm_resp.model_dump(mode="json"),
+        "validation_result": validation.model_dump(mode="json"),
+        "meta": {},
+        "nlu_result": nlu_result.model_dump(mode="json") if nlu_result is not None else None,
+        "approved_iris": approved_iris,
+        "excluded_iris": excluded_iris,
+        "retrieved_chunks": [c.model_dump(mode="json") for c in retrieved_chunks] if retrieved_chunks else None,
+        "stage_timings_ms": stage_timings_ms,
+    }
+    try:
+        resp = httpx.post(
+            f"{AUDIT_URL.rstrip('/')}/audit",
+            json=payload,
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover
+        _handle_httpx_error(exc, "Audit")
+    if resp.status_code != 200:
+        raise HTTPException(502, f"Audit service error: {resp.text}")
+    return resp.json()
+
+
+def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
+    metrics: Dict[str, Any] = {}
+    errors: List[str] = []
+    start_total = _now_ms()
+
+    try:
+        t0 = _now_ms()
+        nlu_result = call_nlu(req)
+        metrics["nlu_ms"] = _now_ms() - t0
+
+        if nlu_result.gate_decision == "block":
+            gate_reason = nlu_result.gate_reason or "blocked"
+            blocked_llm = LLMResponse(answer=f"Request blocked: {gate_reason}.", citations=[])
+            blocked_validation = ValidationResult(
+                allowed=False, reasons=[gate_reason], violated_rules=["InputGateBlock"]
+            )
+            partial_timings = {k: v for k, v in metrics.items() if isinstance(v, float)}
+            audit_info = call_audit(
+                user_query=req.text,
+                llm_resp=blocked_llm,
+                validation=blocked_validation,
+                nlu_result=nlu_result,
+                stage_timings_ms=partial_timings,
+            )
+            metrics["total_ms"] = _now_ms() - start_total
+            return {
+                "request": req.model_dump(mode="json"),
+                "response": GatewayQueryResponse(
+                    allowed=False,
+                    reasons=blocked_validation.reasons,
+                    violated_rules=blocked_validation.violated_rules,
+                    answer=blocked_llm,
+                    audit_hash=audit_info.get("hash", ""),
+                ).model_dump(mode="json"),
+                "metrics": metrics,
+                "error": None,
+            }
+
+        t0 = _now_ms()
+        if req.bypass_reasoner:
+            all_statuses: List[ReasonerStatus] = []
+        else:
+            all_statuses = call_reasoner()
+        metrics["reasoner_ms"] = _now_ms() - t0
+
+        # --- SPARQL grounding + RAG retrieval ---
+        if req.bypass_reasoner:
+            approved_law_iris = None
+            sparql_query_str = None
+            sparql_bindings: List = []
+            sparql_article_numbers: List[str] = []
+            excluded_iris: List[str] = []
+            t0 = _now_ms()
+            rag_response = call_rag(
+                query=req.text,
+                nlu=nlu_result,
+                max_chunks=req.max_chunks,
+                law_statuses=all_statuses,
+                approved_law_iris=None,
+            )
+            metrics["sparql_ms"] = 0.0
+            metrics["rag_ms"] = _now_ms() - t0
+            metrics["retrieved_chunks"] = len(rag_response.chunks)
+        elif nlu_result.intent == "compare_jurisdictions" and nlu_result.secondary_jurisdiction:
+            t0 = _now_ms()
+            rag_response, approved_law_iris, sparql_query_str, excluded_iris, sparql_bindings = (
+                _run_comparison_retrieval(req, nlu_result, all_statuses)
+            )
+            sparql_article_numbers: List[str] = []
+            metrics["sparql_ms"] = 0.0
+            metrics["rag_ms"] = _now_ms() - t0
+            metrics["retrieved_chunks"] = len(rag_response.chunks)
+        else:
+            t0 = _now_ms()
+            approved_law_iris, sparql_query_str, sparql_bindings, excluded_iris, sparql_article_numbers = (
+                _run_sparql_grounding(nlu_result, all_statuses)
+            )
+            metrics["sparql_ms"] = _now_ms() - t0
+
+            # Hard-block when SPARQL grounding succeeded but returned zero active laws
+            if GATEWAY_SPARQL_GROUNDING and approved_law_iris is not None and len(approved_law_iris) == 0:
+                blocked_llm = LLMResponse(
+                    answer="No verified active legal provision found for this query.",
+                    citations=[],
+                )
+                blocked_validation = ValidationResult(
+                    allowed=False,
+                    reasons=["No verified active legal provision found for this query."],
+                    violated_rules=["SparqlGroundingBlock"],
+                )
+                partial_timings = {k: v for k, v in metrics.items() if isinstance(v, float)}
+                audit_info = call_audit(
+                    user_query=req.text,
+                    llm_resp=blocked_llm,
+                    validation=blocked_validation,
+                    nlu_result=nlu_result,
+                    sparql_query=sparql_query_str,
+                    sparql_result=sparql_bindings,
+                    approved_iris=approved_law_iris,
+                    excluded_iris=excluded_iris,
+                    stage_timings_ms=partial_timings,
+                )
+                metrics["total_ms"] = _now_ms() - start_total
+                return {
+                    "request": req.model_dump(mode="json"),
+                    "response": GatewayQueryResponse(
+                        allowed=False,
+                        reasons=blocked_validation.reasons,
+                        violated_rules=blocked_validation.violated_rules,
+                        answer=blocked_llm,
+                        audit_hash=audit_info.get("hash", ""),
+                    ).model_dump(mode="json"),
+                    "metrics": metrics,
+                    "error": None,
+                }
+
+            t0 = _now_ms()
+            summary_mode = _is_summary_query(req.text)
+            consent_summary = _is_consent_summary_query(req.text, nlu_result)
+            exception_hint = consent_summary and _summary_mentions_exceptions(req.text)
+
+            if consent_summary and nlu_result.intent != "article_lookup":
+                article_numbers = ["5"]
+                if exception_hint:
+                    article_numbers.append("6")
+                rag_response = _retrieve_specific_articles(
+                    query=req.text,
+                    nlu=nlu_result,
+                    max_chunks=1,
+                    law_statuses=all_statuses,
+                    article_numbers=article_numbers,
+                )
+            elif sparql_article_numbers and nlu_result.intent == "article_lookup":
+                # Phase 2.6: use SPARQL-derived article numbers for targeted retrieval
+                rag_response = _retrieve_specific_articles(
+                    query=req.text,
+                    nlu=nlu_result,
+                    max_chunks=req.max_chunks,
+                    law_statuses=all_statuses,
+                    article_numbers=sparql_article_numbers,
+                    approved_law_iris=approved_law_iris,
+                )
+            else:
+                effective_max_chunks = min(req.max_chunks, 5) if summary_mode else req.max_chunks
+                rag_response = call_rag(
+                    query=req.text,
+                    nlu=nlu_result,
+                    max_chunks=effective_max_chunks,
+                    law_statuses=all_statuses,
+                    approved_law_iris=approved_law_iris,
+                )
+
+            if rag_response.chunks:
+                full_article_chunks = [
+                    c for c in rag_response.chunks if isinstance(c, RAGChunk) and not _is_subchunk(c)
+                ]
+                if nlu_result.intent == "article_lookup" and full_article_chunks:
+                    rag_response = RAGRetrievalResponse(
+                        chunks=_dedupe_by_article(full_article_chunks)
+                    )
+                else:
+                    rerank_keep = 1 if _ARTICLE_ABOUT_RE.search(req.text) else 3
+                    if GATEWAY_ENABLE_LLM_RERANK:
+                        reranked = _rerank_chunks_with_llm(
+                            req.text,
+                            rag_response.chunks,
+                            max_keep=rerank_keep,
+                        )
+                    else:
+                        reranked = _filter_relevant_chunks(
+                            query=req.text,
+                            chunks=rag_response.chunks,
+                            max_chunks=rerank_keep,
+                        )
+                    rag_response = RAGRetrievalResponse(chunks=reranked)
+            metrics["rag_ms"] = _now_ms() - t0
+            metrics["retrieved_chunks"] = len(rag_response.chunks)
+
+        t0 = _now_ms()
+        if (
+            nlu_result.intent == "article_lookup"
+            and rag_response.chunks
+            and _use_deterministic_article_lookup(req.text)
+        ):
+            llm_resp = _build_article_lookup_response(req.text, rag_response.chunks)
+        elif nlu_result.intent == "article_lookup" and rag_response.chunks:
+            llm_resp = _generate_article_explanation_response(
+                user_query=req.text,
+                nlu=nlu_result,
+                rag_response=rag_response,
+                law_statuses=all_statuses,
+            )
+        else:
+            llm_resp = call_llm(
+                    user_query=req.text,
+                    nlu=nlu_result,
+                    chunks=rag_response,
+                    law_statuses=all_statuses,
+                )
+        llm_resp = _enforce_citation_scope(rag_response.chunks, llm_resp, req.text)
+        metrics["llm_ms"] = _now_ms() - t0
+
+        t0 = _now_ms()
+        statuses_for_cited = _filter_statuses_for_citations(
+            all_statuses,
+            llm_resp.citations,
+        )
+        if req.bypass_validator:
+            validation = ValidationResult(allowed=True, reasons=[], violated_rules=[])
+        else:
+            validation = call_validator(
+                user_query=req.text,
+                nlu=nlu_result,
+                llm_resp=llm_resp,
+                law_statuses=statuses_for_cited,
+                approved_iris=approved_law_iris if approved_law_iris else None,
+            )
+        metrics["validator_ms"] = _now_ms() - t0
+
+        t0 = _now_ms()
+        stage_timings_ms = {k: v for k, v in metrics.items() if isinstance(v, float)}
+        audit_info = call_audit(
+            user_query=req.text,
+            llm_resp=llm_resp,
+            validation=validation,
+            nlu_result=nlu_result,
+            sparql_query=sparql_query_str,
+            sparql_result=sparql_bindings,
+            approved_iris=approved_law_iris,
+            excluded_iris=excluded_iris,
+            retrieved_chunks=rag_response.chunks,
+            stage_timings_ms=stage_timings_ms,
+        )
+        metrics["audit_ms"] = _now_ms() - t0
+
+        metrics["total_ms"] = _now_ms() - start_total
+
+        return {
+            "request": req.model_dump(mode="json"),
+            "response": GatewayQueryResponse(
+                allowed=validation.allowed,
+                reasons=validation.reasons,
+                violated_rules=validation.violated_rules,
+                answer=llm_resp,
+                audit_hash=audit_info.get("hash", ""),
+            ).model_dump(mode="json"),
+            "metrics": metrics,
+            "error": None,
+        }
+    except HTTPException as exc:
+        metrics["total_ms"] = _now_ms() - start_total
+        errors.append(str(exc.detail))
+        return {
+            "request": req.model_dump(mode="json"),
+            "response": None,
+            "metrics": metrics,
+            "error": str(exc.detail),
+            "status_code": exc.status_code,
+        }
+    except Exception as exc:
+        metrics["total_ms"] = _now_ms() - start_total
+        errors.append(str(exc))
+        return {
+            "request": req.model_dump(mode="json"),
+            "response": None,
+            "metrics": metrics,
+            "error": str(exc),
+            "status_code": 500,
+        }
+
+
+@app.post("/ingest/upload")
+async def ingest_upload(request: Request) -> Response:
+    """
+    Proxy file/text uploads for ingestion to the ingestion service.
+
+    This forwards the raw multipart/form-data (or other body) to the
+    ingestion-service /upload endpoint so that the web GUI only talks to the
+    gateway.
+    """
+
+    body = await request.body()
+    content_type = request.headers.get("content-type", "")
+
+    try:
+        resp = httpx.post(
+            f"{INGESTION_URL.rstrip('/')}/upload",
+            content=body,
+            headers={"Content-Type": content_type},
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover - network-specific
+        _handle_httpx_error(exc, "Ingestion")
+
+    return Response(
+        status_code=resp.status_code,
+        content=resp.content,
+        media_type=resp.headers.get("content-type", "application/json"),
+    )
+
+
+@app.get("/ingest/preview/{session_id}")
+def ingest_preview(session_id: str) -> Dict[str, Any]:
+    """
+    Proxy ingestion preview requests to the ingestion service.
+    """
+
+    try:
+        resp = httpx.get(
+            f"{INGESTION_URL.rstrip('/')}/preview/{session_id}",
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover
+        _handle_httpx_error(exc, "Ingestion")
+
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Ingestion preview error: {resp.text}",
+        )
+
+    return resp.json()
+
+
+@app.post("/ingest/commit/{session_id}")
+def ingest_commit(session_id: str) -> Dict[str, Any]:
+    """
+    Proxy ingestion commit requests to the ingestion service.
+
+    The ingestion service is responsible for updating the ontology file,
+    mirroring changes into GraphDB, and triggering Reasoner refresh/sync.
+    """
+
+    try:
+        resp = httpx.post(
+            f"{INGESTION_URL.rstrip('/')}/commit/{session_id}",
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover
+        _handle_httpx_error(exc, "Ingestion")
+
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Ingestion commit error: {resp.text}",
+        )
+    try:
+        return resp.json()  # type: ignore[no-any-return]
+    except Exception:
+        # Fallback for tests or unusual responses that only provide raw content.
+        try:
+            return json.loads(resp.content.decode("utf-8"))
+        except Exception as exc:  # pragma: no cover - extremely defensive
+            raise HTTPException(
+                status_code=502,
+                detail=f"Ingestion commit returned invalid JSON: {exc}",
+            ) from exc
+
+
+@app.post("/ingest/commit_ontology/{session_id}")
+def ingest_commit_ontology(session_id: str) -> Dict[str, Any]:
+    """
+    Proxy ontology-only commit requests to the ingestion service.
+    """
+
+    try:
+        resp = httpx.post(
+            f"{INGESTION_URL.rstrip('/')}/commit_ontology/{session_id}",
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover
+        _handle_httpx_error(exc, "Ingestion")
+
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Ingestion commit_ontology error: {resp.text}",
+        )
+    return resp.json()
+
+
+@app.post("/ingest/index_vectors/{session_id}")
+def ingest_index_vectors(session_id: str) -> Dict[str, Any]:
+    """
+    Proxy vector indexing requests to the ingestion service.
+    """
+
+    try:
+        resp = httpx.post(
+            f"{INGESTION_URL.rstrip('/')}/index_vectors/{session_id}",
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover
+        _handle_httpx_error(exc, "Ingestion")
+
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Ingestion index_vectors error: {resp.text}",
+        )
+    return resp.json()
+
+
+@app.get("/health")
+def health() -> Dict[str, Any]:
+    """Basic health endpoint describing downstream service URLs."""
+
+    return {
+        "status": "ok",
+        "nlu_url": NLU_URL,
+        "reasoner_url": REASONER_URL,
+        "rag_url": RAG_URL,
+        "llm_url": LLM_URL,
+        "validator_url": VALIDATOR_URL,
+        "audit_url": AUDIT_URL,
+    }
+
+
+@app.post("/query", response_model=GatewayQueryResponse)
+def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
+    """
+    End-to-end legal query pipeline:
+
+    NLU -> Reasoner -> RAG -> LLM -> Validator -> Audit.
+    """
+
+    _stage_t: Dict[str, float] = {}
+
+    # 1. NLU
+    t0 = _now_ms()
+    nlu_result = call_nlu(request)
+    _stage_t["nlu_ms"] = _now_ms() - t0
+
+    # Input gate — block before ontology/SPARQL/RAG work begins
+    if nlu_result.gate_decision == "block":
+        gate_reason = nlu_result.gate_reason or "blocked"
+        blocked_llm = LLMResponse(answer=f"Request blocked: {gate_reason}.", citations=[])
+        blocked_validation = ValidationResult(
+            allowed=False, reasons=[gate_reason], violated_rules=["InputGateBlock"]
+        )
+        audit_info = call_audit(
+            request.text, blocked_llm, blocked_validation,
+            nlu_result=nlu_result, stage_timings_ms=dict(_stage_t),
+        )
+        return GatewayQueryResponse(
+            allowed=False,
+            reasons=blocked_validation.reasons,
+            violated_rules=blocked_validation.violated_rules,
+            answer=blocked_llm,
+            audit_hash=audit_info.get("hash", ""),
+        )
+
+    # 2. Reasoner (law statuses) — skipped in bypass_reasoner mode
+    t0 = _now_ms()
+    if request.bypass_reasoner:
+        all_statuses: List[ReasonerStatus] = []
+    else:
+        all_statuses = call_reasoner()
+    _stage_t["reasoner_ms"] = _now_ms() - t0
+
+    summary_mode = _is_summary_query(request.text)
+
+    # 2.5 SPARQL grounding + 3. RAG retrieval
+    if request.bypass_reasoner:
+        # Baseline mode: skip SPARQL grounding and IRI filtering, call RAG directly
+        approved_law_iris = None
+        sparql_query_str = None
+        sparql_bindings: List = []
+        sparql_article_numbers: List[str] = []
+        excluded_iris: List[str] = []
+        _stage_t["sparql_ms"] = 0.0
+        t0 = _now_ms()
+        rag_response = call_rag(
+            query=request.text,
+            nlu=nlu_result,
+            max_chunks=request.max_chunks,
+            law_statuses=all_statuses,
+            approved_law_iris=None,
+        )
+        _stage_t["rag_ms"] = _now_ms() - t0
+    elif nlu_result.intent == "compare_jurisdictions" and nlu_result.secondary_jurisdiction:
+        t0 = _now_ms()
+        rag_response, approved_law_iris, sparql_query_str, excluded_iris, sparql_bindings = (
+            _run_comparison_retrieval(request, nlu_result, all_statuses)
+        )
+        sparql_article_numbers = []
+        _stage_t["sparql_ms"] = 0.0
+        _stage_t["rag_ms"] = _now_ms() - t0
+    else:
+        # 2.5 SPARQL grounding — candidate IRI set intersected with live reasoner statuses
+        t0 = _now_ms()
+        approved_law_iris, sparql_query_str, sparql_bindings, excluded_iris, sparql_article_numbers = (
+            _run_sparql_grounding(nlu_result, all_statuses)
+        )
+        _stage_t["sparql_ms"] = _now_ms() - t0
+
+        if GATEWAY_SPARQL_GROUNDING and approved_law_iris is not None and len(approved_law_iris) == 0:
+            blocked_llm = LLMResponse(
+                answer="No verified active legal provision found for this query.",
+                citations=[],
+            )
+            blocked_validation = ValidationResult(
+                allowed=False,
+                reasons=["No verified active legal provision found for this query."],
+                violated_rules=["SparqlGroundingBlock"],
+            )
+            audit_info = call_audit(
+                request.text,
+                blocked_llm,
+                blocked_validation,
+                nlu_result=nlu_result,
+                sparql_query=sparql_query_str,
+                sparql_result=sparql_bindings,
+                approved_iris=approved_law_iris,
+                excluded_iris=excluded_iris,
+                stage_timings_ms=dict(_stage_t),
+            )
+            return GatewayQueryResponse(
+                allowed=False,
+                reasons=blocked_validation.reasons,
+                violated_rules=blocked_validation.violated_rules,
+                answer=blocked_llm,
+                audit_hash=audit_info.get("hash", ""),
+            )
+
+        # 3. RAG retrieval
+        t0 = _now_ms()
+        consent_summary = _is_consent_summary_query(request.text, nlu_result)
+        exception_hint = consent_summary and _summary_mentions_exceptions(request.text)
+
+        if consent_summary and nlu_result.intent != "article_lookup":
+            article_numbers = ["5"]
+            if exception_hint:
+                article_numbers.append("6")
+            rag_response = _retrieve_specific_articles(
+                query=request.text,
+                nlu=nlu_result,
+                max_chunks=1,
+                law_statuses=all_statuses,
+                article_numbers=article_numbers,
+            )
+        elif sparql_article_numbers and nlu_result.intent == "article_lookup":
+            # Phase 2.6: use SPARQL-derived article numbers for targeted retrieval
+            rag_response = _retrieve_specific_articles(
+                query=request.text,
+                nlu=nlu_result,
+                max_chunks=request.max_chunks,
+                law_statuses=all_statuses,
+                article_numbers=sparql_article_numbers,
+                approved_law_iris=approved_law_iris,
+            )
+        else:
+            effective_max_chunks = min(request.max_chunks, 5) if summary_mode else request.max_chunks
+            rag_response = call_rag(
+                query=request.text,
+                nlu=nlu_result,
+                max_chunks=effective_max_chunks,
+                law_statuses=all_statuses,
+                approved_law_iris=approved_law_iris,
+            )
+
+        if rag_response.chunks:
+            obligation_mode = _is_obligation_query(request.text)
+            full_article_chunks = [
+                c for c in rag_response.chunks if isinstance(c, RAGChunk) and not _is_subchunk(c)
+            ]
+            if nlu_result.intent == "article_lookup" and full_article_chunks:
+                rag_response = RAGRetrievalResponse(
+                    chunks=_dedupe_by_article(full_article_chunks)
+                )
+            else:
+                rerank_keep = 1 if (summary_mode or nlu_result.intent == "article_lookup" or obligation_mode) else 3
+                if GATEWAY_ENABLE_LLM_RERANK:
+                    reranked = _rerank_chunks_with_llm(
+                        request.text,
+                        rag_response.chunks,
+                        max_keep=rerank_keep,
+                    )
+                else:
+                    reranked = _filter_relevant_chunks(
+                        query=request.text,
+                        chunks=rag_response.chunks,
+                        max_chunks=rerank_keep,
+                    )
+                rag_response = RAGRetrievalResponse(chunks=reranked)
+        _stage_t["rag_ms"] = _now_ms() - t0
+
+    # 4. Answer generation
+    t0 = _now_ms()
+    if (
+        nlu_result.intent == "article_lookup"
+        and rag_response.chunks
+        and _use_deterministic_article_lookup(request.text)
+    ):
+        llm_resp = _build_article_lookup_response(request.text, rag_response.chunks)
+    elif nlu_result.intent == "article_lookup" and rag_response.chunks:
+        llm_resp = _generate_article_explanation_response(
+            user_query=request.text,
+            nlu=nlu_result,
+            rag_response=rag_response,
+            law_statuses=all_statuses,
+        )
+    else:
+        if summary_mode and rag_response.chunks and nlu_result.intent != "compare_jurisdictions":
+            llm_resp = _extractive_summary(rag_response.chunks)
+        else:
+            llm_resp = call_llm(
+                user_query=request.text,
+                nlu=nlu_result,
+                chunks=rag_response,
+                law_statuses=all_statuses,
+            )
+        llm_resp = _enforce_citation_scope(rag_response.chunks, llm_resp, request.text)
+    _stage_t["llm_ms"] = _now_ms() - t0
+
+    # 5. Validator
+    t0 = _now_ms()
+    statuses_for_cited = _filter_statuses_for_citations(
+        all_statuses,
+        llm_resp.citations,
+    )
+    if request.bypass_validator:
+        validation = ValidationResult(allowed=True, reasons=[], violated_rules=[])
+    else:
+        validation = call_validator(
+            user_query=request.text,
+            nlu=nlu_result,
+            llm_resp=llm_resp,
+            law_statuses=statuses_for_cited,
+            approved_iris=approved_law_iris if approved_law_iris else None,
+        )
+    _stage_t["validator_ms"] = _now_ms() - t0
+
+    # 6. Audit
+    audit_info = call_audit(
+        user_query=request.text,
+        llm_resp=llm_resp,
+        validation=validation,
+        nlu_result=nlu_result,
+        sparql_query=sparql_query_str,
+        sparql_result=sparql_bindings,
+        approved_iris=approved_law_iris,
+        excluded_iris=excluded_iris,
+        retrieved_chunks=rag_response.chunks,
+        stage_timings_ms=dict(_stage_t),
+    )
+
+    return GatewayQueryResponse(
+        allowed=validation.allowed,
+        reasons=validation.reasons,
+        violated_rules=validation.violated_rules,
+        answer=llm_resp,
+        audit_hash=audit_info.get("hash", ""),
+    )
+
+
+@app.post("/batch_query")
+async def batch_query(file: UploadFile = File(...)) -> Dict[str, Any]:
+    """
+    Run a batch of queries from an uploaded JSONL file.
+
+    - Each line: {"text": "...", "language": "en"}
+    - Results are persisted to batch_results/run-<timestamp>.jsonl
+    - Returns run metadata and summary stats.
+    """
+
+    if not file.filename.lower().endswith(".jsonl"):
+        raise HTTPException(status_code=400, detail="Only .jsonl files are accepted.")
+
+    raw_bytes = await file.read()
+    try:
+        content = raw_bytes.decode("utf-8")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not decode JSONL as UTF-8.")
+
+    lines = [line for line in content.splitlines() if line.strip()]
+    if not lines:
+        raise HTTPException(status_code=400, detail="No queries found in JSONL file.")
+    if len(lines) > MAX_BATCH_SIZE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Batch too large ({len(lines)}). Max allowed is {MAX_BATCH_SIZE}.",
+        )
+
+    results: List[Dict[str, Any]] = []
+    allowed = blocked = failed = 0
+    latencies_total: List[float] = []
+    latencies_rag: List[float] = []
+    latencies_llm: List[float] = []
+    latencies_validator: List[float] = []
+    rag_hits = 0
+    errors: List[str] = []
+
+    for idx, line in enumerate(lines, start=1):
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            errors.append(f"Line {idx}: invalid JSON")
+            failed += 1
+            continue
+
+        text = str(payload.get("text", "")).strip()
+        if not text:
+            errors.append(f"Line {idx}: missing text")
+            failed += 1
+            continue
+        language = payload.get("language")
+
+        req = GatewayQueryRequest(text=text, language=language, max_chunks=10)
+        result = run_query_with_metrics(req)
+        results.append(result)
+
+        metrics = result.get("metrics", {})
+        latencies_total.append(metrics.get("total_ms", 0.0))
+        latencies_rag.append(metrics.get("rag_ms", 0.0))
+        latencies_llm.append(metrics.get("llm_ms", 0.0))
+        latencies_validator.append(metrics.get("validator_ms", 0.0))
+
+        if metrics.get("retrieved_chunks", 0) > 0:
+            rag_hits += 1
+
+        if result.get("error"):
+            failed += 1
+        else:
+            resp = result.get("response") or {}
+            if resp.get("allowed"):
+                allowed += 1
+            else:
+                blocked += 1
+
+    total = len(lines)
+    run_id = time.strftime("%Y%m%dT%H%M%S")
+    outfile = BATCH_RESULTS_DIR / f"run-{run_id}.jsonl"
+
+    with outfile.open("w", encoding="utf-8") as f:
+        for item in results:
+            f.write(json.dumps(item, ensure_ascii=False))
+            f.write("\n")
+        summary_obj = {
+            "summary": True,
+            "run_id": run_id,
+            "total": total,
+            "allowed": allowed,
+            "blocked": blocked,
+            "failed": failed,
+            "rag_hit_rate": rag_hits / total if total else 0.0,
+            "validator_allow_rate": allowed / total if total else 0.0,
+            "latency_total_ms": _percentiles(latencies_total),
+            "latency_rag_ms": _percentiles(latencies_rag),
+            "latency_llm_ms": _percentiles(latencies_llm),
+            "latency_validator_ms": _percentiles(latencies_validator),
+            "errors": errors,
+        }
+        f.write(json.dumps(summary_obj, ensure_ascii=False))
+        f.write("\n")
+
+    # Optional index for bookkeeping
+    index_path = BATCH_RESULTS_DIR / "index.json"
+    try:
+        if index_path.exists():
+            with index_path.open("r", encoding="utf-8") as fi:
+                index_data = json.load(fi)
+        else:
+            index_data = []
+        index_data.append(
+            {
+                "run_id": run_id,
+                "file": str(outfile),
+                "timestamp": run_id,
+                "total": total,
+                "allowed": allowed,
+                "blocked": blocked,
+                "failed": failed,
+            }
+        )
+        with index_path.open("w", encoding="utf-8") as fo:
+            json.dump(index_data, fo, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+    download_url = f"/batch_results/{outfile.name}"
+    return {
+        "run_id": run_id,
+        "file_path": str(outfile),
+        "download_url": download_url,
+        "summary": {
+            "total": total,
+            "allowed": allowed,
+            "blocked": blocked,
+            "failed": failed,
+            "rag_hit_rate": rag_hits / total if total else 0.0,
+            "validator_allow_rate": allowed / total if total else 0.0,
+            "latency_total_ms": _percentiles(latencies_total),
+            "latency_rag_ms": _percentiles(latencies_rag),
+            "latency_llm_ms": _percentiles(latencies_llm),
+            "latency_validator_ms": _percentiles(latencies_validator),
+            "errors": errors,
+        },
+    }
+
+
+@app.get("/batch_results/{filename}")
+def download_batch_result(filename: str) -> FileResponse:
+    target = BATCH_RESULTS_DIR / filename
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Batch result not found.")
+    return FileResponse(
+        target,
+        media_type="application/jsonl",
+        filename=target.name,
+    )
+
+
+__all__ = [
+    "app",
+    "GatewayQueryRequest",
+    "GatewayQueryResponse",
+    "call_nlu",
+    "call_reasoner",
+    "call_rag",
+    "call_llm",
+    "call_validator",
+    "call_audit",
+    "build_candidate_query",
+    "execute_sparql",
+    "parse_sparql_result",
+    "SPARQLError",
+    "GATEWAY_SPARQL_GROUNDING",
+]

@@ -1,0 +1,151 @@
+{
+  "$defs": {
+    "LLMResponse": {
+      "description": "Canonicalized LLM response used across the system.",
+      "properties": {
+        "answer": {
+          "description": "Model-generated answer text.",
+          "title": "Answer",
+          "type": "string"
+        },
+        "citations": {
+          "description": "List of cited law IRIs or article identifiers.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Citations",
+          "type": "array"
+        },
+        "raw_model_info": {
+          "additionalProperties": true,
+          "description": "Optional raw metadata about the model call (tokens, model id, etc.).",
+          "title": "Raw Model Info",
+          "type": "object"
+        },
+        "validity": {
+          "default": "tentative",
+          "description": "Self-reported validity status before SHACL validation.",
+          "enum": [
+            "tentative",
+            "valid",
+            "invalid"
+          ],
+          "title": "Validity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "answer"
+      ],
+      "title": "LLMResponse",
+      "type": "object"
+    },
+    "ValidationResult": {
+      "description": "Output of the SHACL validator.",
+      "properties": {
+        "allowed": {
+          "description": "Whether the response is allowed to be returned to the user.",
+          "title": "Allowed",
+          "type": "boolean"
+        },
+        "reasons": {
+          "description": "Human-readable explanations for the decision.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Reasons",
+          "type": "array"
+        },
+        "violated_rules": {
+          "description": "Identifiers for any violated SHACL shapes or policies.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Violated Rules",
+          "type": "array"
+        }
+      },
+      "required": [
+        "allowed"
+      ],
+      "title": "ValidationResult",
+      "type": "object"
+    }
+  },
+  "description": "Immutable audit entry for a single end-to-end request.",
+  "properties": {
+    "hash": {
+      "description": "Cryptographic hash of the trace payload for integrity.",
+      "title": "Hash",
+      "type": "string"
+    },
+    "law_iris": {
+      "description": "List of law IRIs involved in this request.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Law Iris",
+      "type": "array"
+    },
+    "llm_response": {
+      "$ref": "#/$defs/LLMResponse",
+      "description": "Final LLM response returned (or attempted) for the user."
+    },
+    "meta": {
+      "additionalProperties": true,
+      "description": "Additional metadata (client info, versioning, etc.).",
+      "title": "Meta",
+      "type": "object"
+    },
+    "sparql_query": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "SPARQL query used to retrieve laws, if applicable.",
+      "title": "Sparql Query"
+    },
+    "sparql_result": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "SPARQL JSON result associated with this request.",
+      "title": "Sparql Result"
+    },
+    "timestamp": {
+      "description": "Creation time of this audit entry (UTC).",
+      "format": "date-time",
+      "title": "Timestamp",
+      "type": "string"
+    },
+    "user_query": {
+      "description": "Original user query text.",
+      "title": "User Query",
+      "type": "string"
+    },
+    "validation_result": {
+      "$ref": "#/$defs/ValidationResult",
+      "description": "Outcome of the SHACL validation step."
+    }
+  },
+  "required": [
+    "user_query",
+    "llm_response",
+    "validation_result",
+    "hash"
+  ],
+  "title": "AuditEntry",
+  "type": "object"
+}

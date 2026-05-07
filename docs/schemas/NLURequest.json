@@ -1,0 +1,28 @@
+{
+  "description": "Incoming user query for the NLU parser.",
+  "properties": {
+    "language": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional BCP-47 language tag (e.g. 'en', 'ar').",
+      "title": "Language"
+    },
+    "text": {
+      "description": "Raw user query text.",
+      "title": "Text",
+      "type": "string"
+    }
+  },
+  "required": [
+    "text"
+  ],
+  "title": "NLURequest",
+  "type": "object"
+}

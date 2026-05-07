@@ -1,0 +1,283 @@
+services:
+  graphdb:
+    image: ontotext/graphdb:10.8.0
+    container_name: legal-auditor-graphdb
+    ports:
+      - "7200:7200"
+    environment:
+      - GDB_HEAP_SIZE=2G
+    volumes:
+      - ./data/graphdb:/opt/graphdb/home
+    restart: unless-stopped
+
+  reasoner-service:
+    build:
+      context: .
+    container_name: legal-auditor-reasoner
+    command: uvicorn services.reasoner_service:app --host 0.0.0.0 --port 8001
+    environment:
+      - GRAPHDB_URL=http://graphdb:7200
+      - GRAPHDB_REPOSITORY_ID=legal-auditor
+    depends_on:
+      - graphdb
+    volumes:
+      - ./services:/app/services
+      - ./LegalRuleOntology.ttl:/app/LegalRuleOntology.ttl
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  nlu-service:
+    build:
+      context: .
+    container_name: legal-auditor-nlu
+    command: uvicorn services.nlu_service:app --host 0.0.0.0 --port 8002
+    depends_on:
+      - graphdb
+    volumes:
+      - ./services:/app/services
+    ports:
+      - "8002:8002"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  rag-service:
+    build:
+      context: .
+    container_name: legal-auditor-rag
+    command: uvicorn services.rag_service:app --host 0.0.0.0 --port 8003
+    depends_on:
+      graphdb:
+        condition: service_started
+      vector-service:
+        condition: service_healthy
+    ports:
+      - "8003:8003"
+    environment:
+      - USE_VECTOR_RAG=true
+      - VECTOR_URL=http://vector-service:8008
+      - STATUS_FALLBACK_ALLOW_UNKNOWN=true
+    volumes:
+      - ./services:/app/services
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8003/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  llm-service:
+    build:
+      context: .
+    container_name: legal-auditor-llm
+    command: uvicorn services.llm_service:app --host 0.0.0.0 --port 8004
+    environment:
+      - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen3.5:9b}
+      - OLLAMA_INGESTION_MODEL=${OLLAMA_INGESTION_MODEL:-tinyllama:latest}
+      - OLLAMA_TIMEOUT_SECONDS=${OLLAMA_TIMEOUT_SECONDS:-240}
+      - OLLAMA_INGESTION_TIMEOUT_SECONDS=${OLLAMA_INGESTION_TIMEOUT_SECONDS:-90}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
+      - GEMINI_INGESTION_MODEL=${GEMINI_INGESTION_MODEL:-gemini-2.5-flash}
+      - GEMINI_TIMEOUT_SECONDS=${GEMINI_TIMEOUT_SECONDS:-120}
+      - GEMINI_INGESTION_TIMEOUT_SECONDS=${GEMINI_INGESTION_TIMEOUT_SECONDS:-60}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - OPENROUTER_MODEL=${OPENROUTER_MODEL:-openai/gpt-oss-120b:free}
+      - OPENROUTER_INGESTION_MODEL=${OPENROUTER_INGESTION_MODEL:-openai/gpt-oss-120b:free}
+      - OPENROUTER_TIMEOUT_SECONDS=${OPENROUTER_TIMEOUT_SECONDS:-120}
+      - OPENROUTER_INGESTION_TIMEOUT_SECONDS=${OPENROUTER_INGESTION_TIMEOUT_SECONDS:-60}
+    depends_on:
+      - graphdb
+    volumes:
+      - ./services:/app/services
+    ports:
+      - "8004:8004"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8004/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  validator-service:
+    build:
+      context: .
+    container_name: legal-auditor-validator
+    command: uvicorn services.validator_service:app --host 0.0.0.0 --port 8005
+    depends_on:
+      - graphdb
+    volumes:
+      - ./services:/app/services
+      - ./shapes:/app/shapes
+    ports:
+      - "8005:8005"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8005/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  audit-service:
+    build:
+      context: .
+    container_name: legal-auditor-audit
+    command: uvicorn services.audit_service:app --host 0.0.0.0 --port 8006
+    depends_on:
+      - graphdb
+    volumes:
+      - ./data/audit:/app/data/audit
+      - ./services:/app/services
+    ports:
+      - "8006:8006"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8006/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  ingestion-service:
+    build:
+      context: .
+    container_name: legal-auditor-ingestion
+    command: uvicorn services.ingestion_service:app --host 0.0.0.0 --port 8007
+    environment:
+      - ONTOLOGY_FILE=/app/LegalRuleOntology.ttl
+      - GRAPHDB_URL=http://graphdb:7200
+      - GRAPHDB_REPOSITORY_ID=legal-auditor
+      - REASONER_URL=http://reasoner-service:8001
+      - RAG_URL=http://rag-service:8003
+      - VECTOR_URL=http://vector-service:8008
+      - LLM_URL=http://llm-service:8004
+      - INGESTION_LLM_VERIFY_ENABLED=true
+      - INGESTION_LLM_VERIFY_ALL_ENABLED=false
+      - INGESTION_LLM_VERIFY_FAIL_CLOSED=true
+      - INGESTION_LLM_VERIFY_BATCH_SIZE=8
+      - INGESTION_LLM_VERIFY_TIMEOUT_SECONDS=260
+      - INGESTION_LLM_REPAIR_TIMEOUT_SECONDS=260
+    volumes:
+      - ./LegalRuleOntology.ttl:/app/LegalRuleOntology.ttl
+      - ./data/docs:/app/data/docs
+      - ./data/docs_index:/app/data/docs_index
+      - ./services:/app/services
+    depends_on:
+      graphdb:
+        condition: service_started
+      reasoner-service:
+        condition: service_healthy
+      rag-service:
+        condition: service_healthy
+      vector-service:
+        condition: service_healthy
+      llm-service:
+        condition: service_healthy
+    ports:
+      - "8007:8007"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8007/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  vector-service:
+    build:
+      context: .
+    container_name: legal-auditor-vector
+    command: uvicorn services.vector_service:app --host 0.0.0.0 --port 8008
+    environment:
+      - VECTOR_BACKEND=qdrant
+      - QDRANT_URL=http://qdrant:6333
+      - QDRANT_COLLECTION=laws
+      - EMBED_BACKEND=deterministic
+      - VECTOR_TEST_EMBED_DIM=384
+      - EMBEDDING_MODEL_ID=BAAI/bge-m3
+      - VECTOR_CROSS_ENCODER_MODEL_ID=BAAI/bge-reranker-v2-m3
+      - VECTOR_CROSS_ENCODER_ENABLED=false
+      - EMBEDDING_VERSION=bge-m3-2026-03-05
+      - "VECTOR_EMBED_QUERY_PREFIX=query: "
+      - "VECTOR_EMBED_DOC_PREFIX=passage: "
+    volumes:
+      - ./services:/app/services
+    depends_on:
+      qdrant:
+        condition: service_started
+    ports:
+      - "8008:8008"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8008/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.3
+    container_name: legal-auditor-qdrant
+    ports:
+      - "6333:6333"
+    volumes:
+      - ./data/qdrant:/qdrant/storage
+
+  gateway-service:
+    build:
+      context: .
+    container_name: legal-auditor-gateway
+    command: uvicorn services.gateway_service:app --host 0.0.0.0 --port 8000
+    environment:
+      - NLU_URL=http://nlu-service:8002
+      - REASONER_URL=http://reasoner-service:8001
+      - RAG_URL=http://rag-service:8003
+      - LLM_URL=http://llm-service:8004
+      - VALIDATOR_URL=http://validator-service:8005
+      - AUDIT_URL=http://audit-service:8006
+      - GATEWAY_TIMEOUT_SECONDS=900
+      - GATEWAY_ARTICLE_EXPLANATION_TIMEOUT_SECONDS=20
+      - INGESTION_URL=http://ingestion-service:8007
+      - GRAPHDB_URL=http://graphdb:7200
+      - GRAPHDB_REPOSITORY_ID=legal-auditor
+      - GRAPHDB_TIMEOUT_SECONDS=30
+    depends_on:
+      nlu-service:
+        condition: service_healthy
+      reasoner-service:
+        condition: service_healthy
+      rag-service:
+        condition: service_healthy
+      llm-service:
+        condition: service_healthy
+      validator-service:
+        condition: service_healthy
+      audit-service:
+        condition: service_healthy
+      ingestion-service:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  webapp:
+    build:
+      context: ./webapp
+    container_name: legal-auditor-webapp
+    depends_on:
+      - gateway-service
+    ports:
+      - "4173:4173"

@@ -1,0 +1,68 @@
+{
+  "description": "Status classification for a single law instance.",
+  "properties": {
+    "law_iri": {
+      "description": "Canonical IRI of the law or article.",
+      "title": "Law Iri",
+      "type": "string"
+    },
+    "source_graph": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Named graph or dataset from which this status was derived.",
+      "title": "Source Graph"
+    },
+    "status": {
+      "default": "Unknown",
+      "description": "Reasoner-assigned lifecycle status for the law.",
+      "enum": [
+        "Active",
+        "Superseded",
+        "Deprecated",
+        "Unknown"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "valid_from": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional start of validity interval.",
+      "title": "Valid From"
+    },
+    "valid_to": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional end of validity interval.",
+      "title": "Valid To"
+    }
+  },
+  "required": [
+    "law_iri"
+  ],
+  "title": "ReasonerStatus",
+  "type": "object"
+}

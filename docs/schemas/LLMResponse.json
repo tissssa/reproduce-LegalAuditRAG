@@ -1,0 +1,40 @@
+{
+  "description": "Canonicalized LLM response used across the system.",
+  "properties": {
+    "answer": {
+      "description": "Model-generated answer text.",
+      "title": "Answer",
+      "type": "string"
+    },
+    "citations": {
+      "description": "List of cited law IRIs or article identifiers.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Citations",
+      "type": "array"
+    },
+    "raw_model_info": {
+      "additionalProperties": true,
+      "description": "Optional raw metadata about the model call (tokens, model id, etc.).",
+      "title": "Raw Model Info",
+      "type": "object"
+    },
+    "validity": {
+      "default": "tentative",
+      "description": "Self-reported validity status before SHACL validation.",
+      "enum": [
+        "tentative",
+        "valid",
+        "invalid"
+      ],
+      "title": "Validity",
+      "type": "string"
+    }
+  },
+  "required": [
+    "answer"
+  ],
+  "title": "LLMResponse",
+  "type": "object"
+}

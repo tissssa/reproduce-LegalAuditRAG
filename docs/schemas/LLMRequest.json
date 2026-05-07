@@ -1,0 +1,202 @@
+{
+  "$defs": {
+    "ChunkProvenance": {
+      "description": "Provenance metadata for a retrieved text chunk.",
+      "properties": {
+        "article_number": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Article or section identifier within the law, if available.",
+          "title": "Article Number"
+        },
+        "law_iri": {
+          "description": "IRI of the law from which the chunk came.",
+          "title": "Law Iri",
+          "type": "string"
+        },
+        "source_uri": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "URI or file path for the source document.",
+          "title": "Source Uri"
+        }
+      },
+      "required": [
+        "law_iri"
+      ],
+      "title": "ChunkProvenance",
+      "type": "object"
+    },
+    "RAGChunk": {
+      "description": "Single retrievable text chunk with provenance information.",
+      "properties": {
+        "id": {
+          "description": "Stable identifier for the chunk.",
+          "title": "Id",
+          "type": "string"
+        },
+        "provenance": {
+          "$ref": "#/$defs/ChunkProvenance",
+          "description": "Provenance metadata linking the chunk to the ontology."
+        },
+        "text": {
+          "description": "Plaintext content of the chunk.",
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "provenance"
+      ],
+      "title": "RAGChunk",
+      "type": "object"
+    },
+    "ReasonerStatus": {
+      "description": "Status classification for a single law instance.",
+      "properties": {
+        "law_iri": {
+          "description": "Canonical IRI of the law or article.",
+          "title": "Law Iri",
+          "type": "string"
+        },
+        "source_graph": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Named graph or dataset from which this status was derived.",
+          "title": "Source Graph"
+        },
+        "status": {
+          "default": "Unknown",
+          "description": "Reasoner-assigned lifecycle status for the law.",
+          "enum": [
+            "Active",
+            "Superseded",
+            "Deprecated",
+            "Unknown"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "valid_from": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional start of validity interval.",
+          "title": "Valid From"
+        },
+        "valid_to": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional end of validity interval.",
+          "title": "Valid To"
+        }
+      },
+      "required": [
+        "law_iri"
+      ],
+      "title": "ReasonerStatus",
+      "type": "object"
+    }
+  },
+  "description": "Request payload for the LLM backend.",
+  "properties": {
+    "context_chunks": {
+      "description": "Contextual chunks to ground the LLM answer.",
+      "items": {
+        "$ref": "#/$defs/RAGChunk"
+      },
+      "title": "Context Chunks",
+      "type": "array"
+    },
+    "jurisdiction": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Jurisdiction inferred or selected for the query.",
+      "title": "Jurisdiction"
+    },
+    "law_statuses": {
+      "description": "Status information for laws involved in this query.",
+      "items": {
+        "$ref": "#/$defs/ReasonerStatus"
+      },
+      "title": "Law Statuses",
+      "type": "array"
+    },
+    "risk": {
+      "description": "Risk flags passed through from NLU.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Risk",
+      "type": "array"
+    },
+    "topic": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Ontology topic inferred for the query.",
+      "title": "Topic"
+    },
+    "user_query": {
+      "description": "Original user query text.",
+      "title": "User Query",
+      "type": "string"
+    }
+  },
+  "required": [
+    "user_query"
+  ],
+  "title": "LLMRequest",
+  "type": "object"
+}

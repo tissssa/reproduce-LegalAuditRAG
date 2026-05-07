@@ -1,0 +1,55 @@
+{
+  "description": "Normalized NLU output shared across services.",
+  "properties": {
+    "constraints": {
+      "additionalProperties": true,
+      "description": "Optional structured constraints derived from the query (date ranges, entities, filters, etc.).",
+      "title": "Constraints",
+      "type": "object"
+    },
+    "intent": {
+      "description": "High-level intent label (e.g. 'legal_query').",
+      "title": "Intent",
+      "type": "string"
+    },
+    "jurisdiction": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Normalized jurisdiction identifier (e.g. 'KSA', 'EU').",
+      "title": "Jurisdiction"
+    },
+    "risk": {
+      "description": "List of risk flags (e.g. ['pii_request']).",
+      "items": {
+        "type": "string"
+      },
+      "title": "Risk",
+      "type": "array"
+    },
+    "topic": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Ontology-aligned topic identifier (e.g. 'DataPrivacy').",
+      "title": "Topic"
+    }
+  },
+  "required": [
+    "intent"
+  ],
+  "title": "NLUResult",
+  "type": "object"
+}

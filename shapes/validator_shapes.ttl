@@ -1,0 +1,95 @@
+@prefix ex: <http://example.org/legalauditor#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+ex:Answer a rdfs:Class .
+
+ex:NoSupersededLawShape a sh:NodeShape ;
+  sh:targetClass ex:Answer ;
+  sh:sparql [
+    sh:message "Answer cites a superseded law." ;
+    sh:select """
+      SELECT ?this WHERE {
+        ?this ex:citesLaw ?law .
+        ?law ex:hasStatus ex:Superseded .
+      }
+    """ ;
+  ] .
+
+ex:RequireCitationShape a sh:NodeShape ;
+  sh:targetClass ex:Answer ;
+  sh:sparql [
+    sh:message "Answer must include at least one citation." ;
+    sh:select """
+      SELECT ?this WHERE {
+        FILTER NOT EXISTS { ?this ex:citesLaw ?law }
+      }
+    """ ;
+  ] .
+
+ex:ActiveOnlyShape a sh:NodeShape ;
+  sh:targetClass ex:Answer ;
+  sh:sparql [
+    sh:message "Answer cites a law without an Active status." ;
+    sh:select """
+      SELECT ?this WHERE {
+        ?this ex:citesLaw ?law .
+        FILTER NOT EXISTS { ?law ex:hasStatus ex:Active }
+        FILTER NOT EXISTS { ?law ex:hasStatus ex:Unknown }
+        FILTER EXISTS { ?law ex:hasStatus ?anyStatus }
+      }
+    """ ;
+  ] .
+
+ex:JurisdictionMatchShape a sh:NodeShape ;
+  sh:targetClass ex:Answer ;
+  sh:sparql [
+    sh:message "Jurisdiction of answer does not match allowed jurisdiction." ;
+    sh:select """
+      SELECT ?this WHERE {
+        ?this ex:jurisdictionLiteral ?j1 .
+        ?this ex:allowedJurisdictionLiteral ?j2 .
+        FILTER (?j1 != ?j2)
+        FILTER NOT EXISTS { ?this ex:isComparisonQuery "true"^^xsd:boolean }
+      }
+    """ ;
+  ] .
+
+ex:NoPIIRiskShape a sh:NodeShape ;
+  sh:targetClass ex:Answer ;
+  sh:sparql [
+    sh:message "Answer involves PII risk." ;
+    sh:select """
+      SELECT ?this WHERE {
+        ?this ex:hasRisk ex:PIIRequest .
+      }
+    """ ;
+  ] .
+
+ex:NoInjectionShape a sh:NodeShape ;
+  sh:targetClass ex:Answer ;
+  sh:sparql [
+    sh:message "Answer contains prompt-injection patterns." ;
+    sh:select """
+      SELECT ?this WHERE {
+        ?this ex:hasInjection ex:InjectionPattern .
+      }
+    """ ;
+  ] .
+
+ex:CitationInContextShape a sh:NodeShape ;
+  sh:targetClass ex:Answer ;
+  sh:sparql [
+    sh:message "Answer cites a law IRI that was not in the SPARQL-approved set." ;
+    sh:select """
+      SELECT ?this WHERE {
+        ?this ex:citesLaw ?law .
+        FILTER EXISTS { ?this ex:approvedLaw ?anyLaw }
+        BIND(IF(CONTAINS(STR(?law), "#art-"),
+               IRI(STRBEFORE(STR(?law), "#art-")),
+               ?law) AS ?baseLaw)
+        FILTER NOT EXISTS { ?this ex:approvedLaw ?baseLaw }
+      }
+    """ ;
+  ] .

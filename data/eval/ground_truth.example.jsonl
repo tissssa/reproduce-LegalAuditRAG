@@ -1,0 +1,2 @@
+{"query_id":"q001","text":"What is Article 1 of GDPR about?","language":"en","gold_answer":"Article 1 sets the subject matter and objectives of GDPR.","gold_citations":["http://example.org/legalauditor#Law_EU_GDPR#art-1"],"jurisdiction":"EU","topic":"DataPrivacy"}
+{"query_id":"q002","text":"Summarize Article 5 of the KSA PDPL.","language":"en","gold_answer":"Article 5 covers lawful bases and limits for processing personal data.","gold_citations":["http://example.org/legalauditor#Law_KSA_PDPL_2026#art-5"],"jurisdiction":"KSA","topic":"DataPrivacy"}

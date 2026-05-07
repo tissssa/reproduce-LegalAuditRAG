@@ -1,0 +1,52 @@
+{
+  "description": "Request to the RAG retriever for context chunks.",
+  "properties": {
+    "jurisdiction": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Target jurisdiction (e.g. 'KSA', 'EU'), if specified.",
+      "title": "Jurisdiction"
+    },
+    "law_iris": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional list of specific law IRIs to restrict retrieval.",
+      "title": "Law Iris"
+    },
+    "max_chunks": {
+      "default": 20,
+      "description": "Maximum number of chunks to retrieve.",
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Max Chunks",
+      "type": "integer"
+    },
+    "topic": {
+      "description": "Ontology topic to retrieve content for.",
+      "title": "Topic",
+      "type": "string"
+    }
+  },
+  "required": [
+    "topic"
+  ],
+  "title": "RAGRetrievalRequest",
+  "type": "object"
+}

@@ -1,0 +1,84 @@
+{
+  "$defs": {
+    "ChunkProvenance": {
+      "description": "Provenance metadata for a retrieved text chunk.",
+      "properties": {
+        "article_number": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Article or section identifier within the law, if available.",
+          "title": "Article Number"
+        },
+        "law_iri": {
+          "description": "IRI of the law from which the chunk came.",
+          "title": "Law Iri",
+          "type": "string"
+        },
+        "source_uri": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "URI or file path for the source document.",
+          "title": "Source Uri"
+        }
+      },
+      "required": [
+        "law_iri"
+      ],
+      "title": "ChunkProvenance",
+      "type": "object"
+    },
+    "RAGChunk": {
+      "description": "Single retrievable text chunk with provenance information.",
+      "properties": {
+        "id": {
+          "description": "Stable identifier for the chunk.",
+          "title": "Id",
+          "type": "string"
+        },
+        "provenance": {
+          "$ref": "#/$defs/ChunkProvenance",
+          "description": "Provenance metadata linking the chunk to the ontology."
+        },
+        "text": {
+          "description": "Plaintext content of the chunk.",
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "provenance"
+      ],
+      "title": "RAGChunk",
+      "type": "object"
+    }
+  },
+  "description": "Response from the RAG retriever.",
+  "properties": {
+    "chunks": {
+      "description": "Retrieved chunks filtered by ontology constraints.",
+      "items": {
+        "$ref": "#/$defs/RAGChunk"
+      },
+      "title": "Chunks",
+      "type": "array"
+    }
+  },
+  "title": "RAGRetrievalResponse",
+  "type": "object"
+}
