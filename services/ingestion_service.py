@@ -21,7 +21,6 @@ from services.common.ingestion_config import get_ingestion_config
 from services.common.ingestion_extraction import (
     ExtractedArticle,
     ExtractedLaw,
-    detect_amendment_superseded_iris,
     detect_topics,
     extract_laws_and_articles,
 )
@@ -55,6 +54,8 @@ REQUIRE_PDF_UPLOAD = (
     os.getenv("INGESTION_REQUIRE_PDF_UPLOAD", "true").strip().lower()
     in {"1", "true", "yes", "on"}
 )
+_CID_TOKEN_RE = re.compile(r"\(cid:\d+\)", re.IGNORECASE)
+_LEXICAL_WORD_RE = re.compile(r"[A-Za-z]{3,}")
 
 
 def _load_docs_index() -> Dict[str, Any]:
@@ -162,28 +163,92 @@ def _extract_pdf_text_with_pypdf(raw_bytes: bytes) -> str:
     return parsed
 
 
+def _extract_pdf_text_with_pdfplumber(raw_bytes: bytes) -> str:
+    """
+    Extract text preserving intra-page line breaks so article headings that
+    do not open a new page are still placed on their own lines.
+    """
+
+    try:
+        import pdfplumber
+    except Exception as exc:
+        raise RuntimeError("PDF extraction requires pdfplumber (pip install pdfplumber).") from exc
+
+    pages: list[str] = []
+    with pdfplumber.open(BytesIO(raw_bytes)) as pdf:
+        for page in pdf.pages:
+            text = page.extract_text() or ""
+            if text.strip():
+                pages.append(text.strip())
+
+    parsed = "\n\n".join(pages).strip()
+    if not parsed:
+        raise RuntimeError("pdfplumber did not find readable text in this PDF.")
+    return parsed
+
+
+def _pdf_extraction_quality_issue(text: str) -> str | None:
+    """
+    Return a short reason when PDF extraction produced unusable encoded text.
+
+    Some legal PDFs expose glyph codes such as ``(cid:80)(cid:85)`` instead of
+    real Unicode text. Letting that through creates bad law IDs and one-article
+    ontology commits, so the extractor must fail and try the next backend.
+    """
+
+    sample = (text or "")[:20000]
+    if not sample.strip():
+        return "empty extracted text"
+
+    cid_count = len(_CID_TOKEN_RE.findall(sample))
+    if cid_count < 20:
+        return None
+
+    lexical_words = [
+        word
+        for word in _LEXICAL_WORD_RE.findall(sample)
+        if word.lower() != "cid"
+    ]
+    cid_char_ratio = (cid_count * 8) / max(1, len(sample))
+    if cid_char_ratio >= 0.20 or len(lexical_words) < max(5, cid_count // 4):
+        return (
+            "extracted text appears to be CID glyph codes; use an OCR-capable "
+            "PDF extractor or a text-based source"
+        )
+    return None
+
+
 def _extract_pdf_text(raw_bytes: bytes, filename: str) -> str:
     """
-    Parse PDF bytes via a local text extractor first.
+    Parse PDF bytes, trying pdfplumber first (preserves line breaks within
+    pages), then pypdf, then docling as a last resort.
 
-    Docling can require model files from Hugging Face. For legal PDFs that
-    already contain text, pypdf is faster and works offline.
+    pdfplumber is the preferred backend because it preserves intra-page
+    newlines, which lets the article-heading regex work on PDFs where
+    multiple articles share a single page.
     """
 
     errors: list[str] = []
-    extractors = (
-        ("docling", lambda: _extract_pdf_text_with_docling(raw_bytes, filename)),
-        ("pypdf", lambda: _extract_pdf_text_with_pypdf(raw_bytes)),
-    )
-    if PDF_EXTRACTION_BACKEND != "docling":
+    if PDF_EXTRACTION_BACKEND == "docling":
         extractors = (
+            ("docling", lambda: _extract_pdf_text_with_docling(raw_bytes, filename)),
+            ("pdfplumber", lambda: _extract_pdf_text_with_pdfplumber(raw_bytes)),
+            ("pypdf", lambda: _extract_pdf_text_with_pypdf(raw_bytes)),
+        )
+    else:
+        extractors = (
+            ("pdfplumber", lambda: _extract_pdf_text_with_pdfplumber(raw_bytes)),
             ("pypdf", lambda: _extract_pdf_text_with_pypdf(raw_bytes)),
             ("docling", lambda: _extract_pdf_text_with_docling(raw_bytes, filename)),
         )
 
     for name, extractor in extractors:
         try:
-            return extractor()
+            parsed = extractor()
+            quality_issue = _pdf_extraction_quality_issue(parsed)
+            if quality_issue:
+                raise RuntimeError(quality_issue)
+            return parsed
         except Exception as exc:
             logger.warning("PDF extraction with %s failed: %s", name, exc)
             errors.append(f"{name}: {exc}")
@@ -199,10 +264,101 @@ _VALID_ARTICLE_NUMBER_RE = re.compile(
     r"^(?:\d+[A-Za-z]?(?:[.\-]\d+[A-Za-z]?)*(?:\([a-z]\))?|[IVXLCDM]+)$",
     re.IGNORECASE,
 )
+_UNQUOTED_EMBEDDED_HEADING_RE = re.compile(
+    r"(?m)^[ \t]*(?![`'\"\[\u2018\u2019\u201c\u201d])"
+    r"(?:Article|Art\.|Section|Sec\.|SEC\.|SECTION)\s+"
+    r"\d+[A-Za-z]?(?:[.\-]\d+[A-Za-z]?)*(?:\([a-z]\))?\b"
+)
+_TOC_STYLE_ARTICLE_RE = re.compile(r"^(?:Sec\.|Art\.)\s+\d", re.IGNORECASE)
 
 
 def _has_text_content(article: ExtractedArticle) -> bool:
     return bool((article.text or "").strip())
+
+
+def _normalise_article_number(number: str) -> str:
+    return re.sub(r"\s+", "", number or "").strip().upper()
+
+
+def _article_quality_score(article: ExtractedArticle) -> int:
+    """
+    Rank duplicate article candidates for the same law/number.
+
+    Longer body text is usually the real section body; short abbreviated
+    ``Sec.``/``Art.`` entries are commonly table-of-contents rows.
+    """
+
+    title = (article.title or "").strip()
+    text = (article.text or "").strip()
+    score = len(text)
+    if _TOC_STYLE_ARTICLE_RE.match(title) and len(text) < 1500:
+        score -= 1000
+    if re.match(r"^(?:SEC\.|SECTION|ARTICLE)\s+", title):
+        score += 500
+    if article.topics:
+        score += min(100, len(article.topics) * 10)
+    return score
+
+
+def _deduplicate_articles_by_number(laws: List[ExtractedLaw]) -> List[ExtractedLaw]:
+    """
+    Keep one article per law/article_number before RDF generation.
+
+    RDF IRIs are derived from country, law ID, and article number. If duplicate
+    candidates survive extraction, rdflib merges their attributes into one node,
+    which is the Article 101 failure mode seen in HIPAA 1996.
+    """
+
+    cleaned: List[ExtractedLaw] = []
+    dropped = 0
+    for law in laws:
+        best_by_number: dict[str, ExtractedArticle] = {}
+        order: list[str] = []
+        for article in law.articles:
+            key = _normalise_article_number(article.article_number)
+            if not key:
+                key = f"__missing_{len(order)}"
+            current = best_by_number.get(key)
+            if current is None:
+                best_by_number[key] = article
+                order.append(key)
+                continue
+
+            dropped += 1
+            if _article_quality_score(article) > _article_quality_score(current):
+                best_by_number[key] = article
+
+        articles = [best_by_number[key] for key in order if key in best_by_number]
+        if articles:
+            cleaned.append(
+                ExtractedLaw(
+                    country_code=law.country_code,
+                    law_id=law.law_id,
+                    title=law.title,
+                    articles=articles,
+                    effective_date=law.effective_date,
+                    expiry_date=law.expiry_date,
+                )
+            )
+
+    if dropped:
+        logger.warning("Dropped %d duplicate extracted articles before ontology commit.", dropped)
+    return cleaned
+
+
+def _article_needs_llm_split(article: ExtractedArticle, threshold: int) -> bool:
+    """
+    Only send likely merged bodies to the LLM splitter.
+
+    Long legal sections can legitimately quote nested ``SEC.`` headings from
+    another act. The splitter should run only when the body contains an
+    additional unquoted top-level heading, not merely because it is long.
+    """
+
+    text = article.text or ""
+    if not _has_text_content(article) or len(text) <= threshold:
+        return False
+    return _UNQUOTED_EMBEDDED_HEADING_RE.search(text) is not None
 
 
 def _normalise_for_span_match(text: str) -> str:
@@ -446,14 +602,168 @@ def _repair_or_drop_empty_articles_with_llm(
     return cleaned
 
 
+def _llm_ingestion_split_enabled() -> bool:
+    return _env_flag("INGESTION_LLM_SPLIT_ENABLED", "false")
+
+
+def _split_merged_article_with_llm(
+    *,
+    law: ExtractedLaw,
+    article: ExtractedArticle,
+) -> list[ExtractedArticle] | None:
+    """
+    Ask the LLM to split a suspiciously long article body that likely contains
+    multiple merged articles (e.g. when pypdf stripped intra-page newlines).
+
+    Returns a non-empty list of replacement articles on success, or None to
+    leave the original article unchanged.  Every returned article's text is
+    validated as an exact substring of the original body before use.
+    """
+    cfg = get_ingestion_config()
+    payload = {
+        "law_title": law.title,
+        "country_code": law.country_code,
+        "law_id": law.law_id,
+        "article_number": article.article_number,
+        "title": article.title,
+        "body": article.text,
+    }
+
+    try:
+        resp = httpx.post(
+            f"{cfg.llm_url.rstrip('/')}/ingestion/split",
+            json=payload,
+            timeout=float(os.getenv("INGESTION_LLM_SPLIT_TIMEOUT_SECONDS", "120")),
+        )
+    except Exception as exc:
+        if _llm_ingestion_fail_closed():
+            raise HTTPException(
+                status_code=502,
+                detail=f"LLM ingestion split failed for article {article.article_number}: {exc}",
+            ) from exc
+        logger.warning("LLM ingestion split failed open for article %s: %s", article.article_number, exc)
+        return None
+
+    if resp.status_code != 200:
+        if _llm_ingestion_fail_closed():
+            raise HTTPException(
+                status_code=502,
+                detail=f"LLM ingestion split service error for article {article.article_number}: {resp.text}",
+            )
+        logger.warning("LLM ingestion split failed open with status %s", resp.status_code)
+        return None
+
+    data = resp.json()
+    action = data.get("action")
+
+    if action == "single":
+        return None
+
+    if action != "split":
+        logger.warning(
+            "LLM split returned action=%r for article %s, keeping original",
+            action,
+            article.article_number,
+        )
+        return None
+
+    result: list[ExtractedArticle] = []
+    for item in data.get("articles") or []:
+        art_num = str(item.get("article_number") or "").strip()
+        art_title = str(item.get("title") or "").strip()
+        art_text = str(item.get("text") or "").strip()
+
+        if not art_num or not art_text:
+            logger.warning(
+                "LLM split returned empty article_number or text under article %s, skipping item",
+                article.article_number,
+            )
+            continue
+
+        if not _source_contains_span(article.text, art_text):
+            logger.warning(
+                "LLM split text for sub-article %s was not an exact span of parent %s body, skipping",
+                art_num,
+                article.article_number,
+            )
+            continue
+
+        result.append(
+            ExtractedArticle(
+                country_code=article.country_code,
+                law_id=article.law_id,
+                article_number=art_num,
+                title=art_title or f"Article {art_num}",
+                text=art_text,
+                topics=detect_topics(f"{art_title}\n{art_text}"),
+            )
+        )
+
+    if not result:
+        logger.warning(
+            "LLM split produced no valid sub-articles for %s, keeping original",
+            article.article_number,
+        )
+        return None
+
+    logger.info(
+        "LLM split article %s into %d articles: %s",
+        article.article_number,
+        len(result),
+        [a.article_number for a in result],
+    )
+    return result
+
+
+def _split_merged_articles_with_llm(laws: List[ExtractedLaw]) -> List[ExtractedLaw]:
+    """
+    Iterate over all extracted articles.  Any article whose body exceeds the
+    configured threshold is sent to the LLM to check whether it contains
+    multiple merged articles and should be split.
+    """
+    threshold = int(os.getenv("INGESTION_LLM_SPLIT_THRESHOLD", "2000"))
+    result: List[ExtractedLaw] = []
+    total_extra = 0
+
+    for law in laws:
+        new_articles: list[ExtractedArticle] = []
+        for article in law.articles:
+            if _article_needs_llm_split(article, threshold):
+                split = _split_merged_article_with_llm(law=law, article=article)
+                if split:
+                    new_articles.extend(split)
+                    total_extra += len(split) - 1
+                    continue
+            new_articles.append(article)
+        result.append(
+            ExtractedLaw(
+                country_code=law.country_code,
+                law_id=law.law_id,
+                title=law.title,
+                articles=new_articles,
+                effective_date=law.effective_date,
+                expiry_date=law.expiry_date,
+            )
+        )
+
+    if total_extra:
+        logger.info("LLM body-split produced %d additional articles.", total_extra)
+    return result
+
+
 def _prepare_extracted_laws_for_ingestion(
     laws: List[ExtractedLaw],
     source_text: str,
 ) -> List[ExtractedLaw]:
+    laws = _deduplicate_articles_by_number(laws)
+    if _llm_ingestion_split_enabled():
+        laws = _split_merged_articles_with_llm(laws)
+        laws = _deduplicate_articles_by_number(laws)
     if _llm_ingestion_repair_enabled():
         cleaned = _repair_or_drop_empty_articles_with_llm(laws, source_text)
     else:
         cleaned = _drop_empty_articles(laws)
+    cleaned = _deduplicate_articles_by_number(cleaned)
     if laws and not cleaned:
         raise HTTPException(
             status_code=422,
@@ -471,6 +781,7 @@ def _basic_article_extraction_issues(laws: List[ExtractedLaw]) -> List[str]:
     for law in laws:
         if not law.country_code or not law.law_id:
             issues.append(f"{law.title or 'law'} is missing country_code or law_id.")
+        seen_numbers: set[str] = set()
         for article in law.articles:
             label = f"{law.law_id} article {article.article_number or '<missing>'}"
             number = (article.article_number or "").strip()
@@ -480,6 +791,11 @@ def _basic_article_extraction_issues(laws: List[ExtractedLaw]) -> List[str]:
                 issues.append(f"{label} is missing article_number.")
             elif _INVALID_ARTICLE_NUMBER_RE.match(number) or not _VALID_ARTICLE_NUMBER_RE.match(number):
                 issues.append(f"{label} has invalid article_number {number!r}.")
+            else:
+                normalised_number = _normalise_article_number(number)
+                if normalised_number in seen_numbers:
+                    issues.append(f"{label} duplicates article_number {number!r}.")
+                seen_numbers.add(normalised_number)
             if not title:
                 issues.append(f"{label} is missing title.")
             if not text:
@@ -739,6 +1055,8 @@ def _derive_law_id_for_session(session_id: str, req: UploadRequest) -> str:
 
     text_lower = (req.text or "").lower()
     jurisdiction = (req.jurisdiction_hint or "").upper()
+    filename_lower = Path(req.file_path).name.lower() if req.file_path else ""
+    normalized_filename_lower = re.sub(r"[^a-z0-9]+", " ", filename_lower)
 
     # Special handling for the KSA Personal Data Protection Law (PDPL).
     if jurisdiction == "KSA" and "personal data protection law" in text_lower:
@@ -752,8 +1070,6 @@ def _derive_law_id_for_session(session_id: str, req: UploadRequest) -> str:
             return f"PDPL_{year}"
         return "PDPL"
 
-    filename_lower = Path(req.file_path).name.lower() if req.file_path else ""
-
     # HITECH detection must run before generic HIPAA detection because HITECH
     # text repeatedly mentions HIPAA privacy/security law.
     if (
@@ -766,7 +1082,11 @@ def _derive_law_id_for_session(session_id: str, req: UploadRequest) -> str:
         or "sec. 13401" in text_lower
         or "sec. 13402" in text_lower
         or "hitech" in filename_lower
-        or "2009" in filename_lower
+        or (
+            jurisdiction == "US_HIPAA"
+            and "2009" in normalized_filename_lower.split()
+            and ("hipaa" in normalized_filename_lower or "hippa" in normalized_filename_lower)
+        )
     ):
         return "HITECH_2009"
 
@@ -775,6 +1095,11 @@ def _derive_law_id_for_session(session_id: str, req: UploadRequest) -> str:
         "health insurance portability" in text_lower
         or "hipaa" in text_lower
         or "42 usc" in text_lower
+        or (
+            jurisdiction == "US_HIPAA"
+            and "1996" in normalized_filename_lower.split()
+            and ("hipaa" in normalized_filename_lower or "hippa" in normalized_filename_lower)
+        )
     ):
         return "HIPAA_1996"
 
@@ -788,12 +1113,46 @@ def _derive_law_id_for_session(session_id: str, req: UploadRequest) -> str:
 
     # Generic filename-based identifier for other laws.
     if req.file_path:
-        stem = Path(req.file_path).stem
-        cleaned = re.sub(r"[^A-Za-z0-9]+", "_", stem).strip("_")
+        cleaned = _normalise_law_id_from_upload_stem(
+            Path(req.file_path).stem,
+            jurisdiction_hint=jurisdiction,
+        )
         if cleaned:
-            return cleaned.upper()
+            return cleaned
 
     return default_id
+
+
+def _normalise_law_id_from_upload_stem(
+    stem: str,
+    *,
+    jurisdiction_hint: str = "",
+) -> str:
+    """
+    Convert an uploaded document stem into a stable law id.
+
+    Upload storage names include operational metadata such as jurisdiction
+    prefix and UTC timestamp. Those must not become ontology identifiers for
+    arbitrary new laws.
+    """
+
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", stem or "").strip("_")
+    if not cleaned:
+        return ""
+
+    cleaned = re.sub(r"_20\d{6}T\d{6}Z$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"_\d{8}T\d{6}Z$", "", cleaned, flags=re.IGNORECASE)
+
+    prefixes = []
+    hint = (jurisdiction_hint or "").strip("_").upper()
+    if hint:
+        prefixes.append(hint)
+    prefixes.extend(["US_HIPAA", "KSA", "EU", "US", "UNK"])
+    for prefix in sorted(set(prefixes), key=len, reverse=True):
+        cleaned = re.sub(rf"^{re.escape(prefix)}_", "", cleaned, flags=re.IGNORECASE)
+
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    return cleaned.upper()
 
 
 def _build_chunks_from_laws(laws) -> list[dict]:
@@ -1214,8 +1573,13 @@ def commit(
     Accepts optional ``CommitHints`` for amendment-aware ingestion: when hints
     name a superseded law IRI, new vectors are upserted first and the old law's
     vectors are deleted only after a successful upsert, preventing zero-retrieval
-    windows. If no explicit hints are given, the text is scanned for amendment
-    cue words (amends, supersedes, replaces, repeals) as a fallback.
+    windows.
+
+    ``isSupersededBy`` is an authoritative editorial assertion used by the SWRL
+    reasoner to infer ``hasStatus :Superseded``.  It is therefore only written
+    when explicitly declared via ``CommitHints``; automatic keyword scanning of
+    the uploaded text is intentionally not performed to prevent spurious
+    supersession inferences from degrading RAG retrieval.
     """
 
     req = _SESSIONS.get(session_id)
@@ -1232,17 +1596,15 @@ def commit(
     )
     laws = _prepare_extracted_laws_for_ingestion(laws, req.text)
 
-    # Determine superseded IRIs: explicit hints take precedence over text detection.
+    # Superseded IRIs come only from explicit CommitHints — never from text scanning.
     superseded_iris: List[str] = []
-    if hints is not None and any([hints.supersedes_law_iri, hints.supersedes_article_iri, hints.amendment_of]):
+    if hints is not None:
         if hints.supersedes_law_iri:
             superseded_iris.append(hints.supersedes_law_iri)
         if hints.supersedes_article_iri:
             superseded_iris.append(hints.supersedes_article_iri)
         if hints.amendment_of:
             superseded_iris.append(hints.amendment_of)
-    else:
-        superseded_iris = detect_amendment_superseded_iris(req.text)
 
     if laws:
         # 2. Build RDF graph, record supersession relationships, merge into ontology.

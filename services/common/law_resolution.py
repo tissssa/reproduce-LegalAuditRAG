@@ -42,13 +42,17 @@ def resolve_law_iris_from_query(
         if juris in {"EU", ""}:
             law_iris.append(law_iri("EU", "GDPR"))
 
-    if (
-        "hipaa" in normalized
-        or "health insurance portability" in normalized
-        or "hitech" in normalized
-    ):
+    if "hitech" in normalized:
         if juris in {"US_HIPAA", "US", ""}:
-            law_iris.append(law_iri("US_HIPAA", "HIPAA_1996"))
+            iri = law_iri("US_HIPAA", "HITECH_2009")
+            if iri not in law_iris:
+                law_iris.append(iri)
+
+    if "hipaa" in normalized or "health insurance portability" in normalized:
+        if juris in {"US_HIPAA", "US", ""}:
+            iri = law_iri("US_HIPAA", "HIPAA_1996")
+            if iri not in law_iris:
+                law_iris.append(iri)
 
     return law_iris
 

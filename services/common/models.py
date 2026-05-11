@@ -170,7 +170,7 @@ class RAGRetrievalRequest(BaseModel):
         ),
     )
     max_chunks: int = Field(
-        20,
+        5,
         ge=1,
         le=100,
         description="Maximum number of chunks to retrieve.",

@@ -31,7 +31,8 @@ def test_health_endpoint() -> None:
 
 def test_build_status_insert_query_basic() -> None:
   """
-  build_status_insert_query should emit a valid INSERT DATA statement.
+  build_status_insert_query should emit a DELETE+INSERT SPARQL Update so that
+  stale status triples are cleared before new ones are written.
   """
 
   snapshot = ReasonerStatusSnapshot(
@@ -49,6 +50,7 @@ def test_build_status_insert_query_basic() -> None:
       graph_iri="http://example.org/legalauditor/statusGraph",
   )
 
+  assert "DELETE" in query
   assert "INSERT DATA" in query
   assert "GRAPH <http://example.org/legalauditor/statusGraph>" in query
   assert "<http://example.org/legalauditor#Law1>" in query

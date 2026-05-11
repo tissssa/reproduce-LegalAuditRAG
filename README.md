@@ -60,7 +60,7 @@ The shared ontology is `LegalRuleOntology.ttl`. All law IRIs follow the pattern 
 - Legal text is chunked at article granularity; each chunk carries ontology provenance (law IRI, article number, topic, jurisdiction, status).
 - Retrieval is triple-filtered: `hasStatus=Active` ∧ `belongsToJurisdiction=<query jurisdiction>` ∧ `coversTopic=<query topic>`.
 - Embedding backend: `BAAI/bge-m3` via EmbedAnything (falls back to deterministic hash embeddings for offline/dev use).
-- Optional cross-encoder re-ranking (`BAAI/bge-reranker-v2-m3`) and LLM-based re-ranking (`GATEWAY_ENABLE_LLM_RERANK=true`).
+- Optional cross-encoder re-ranking (`BAAI/bge-reranker-v2-m3`) and LLM-based re-ranking (`GATEWAY_ENABLE_LLM_RERANK=false` by default for local Ollama runs).
 
 ### LLM Integration (Multi-Provider)
 Three LLM backends are supported. Select via `LLM_PROVIDER` in `.env` or as a CLI argument to `run.sh`:
@@ -245,13 +245,21 @@ cd webapp && npm test -- --watch=false    # React unit tests
 | `LLM_PROVIDER` | `ollama` | Active LLM backend: `ollama`, `gemini`, or `openrouter` |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama API endpoint |
 | `OLLAMA_MODEL` | `qwen3.5:9b` | Ollama model name |
+| `OLLAMA_TIMEOUT_SECONDS` | `600` | Timeout for normal Ollama answer generation |
+| `OLLAMA_NUM_PREDICT` | `512` | Maximum tokens generated for normal answers |
+| `OLLAMA_NUM_CTX` | `4096` | Ollama context window for normal answers |
+| `OLLAMA_TEMPERATURE` | `0.1` | Ollama answer-generation temperature |
 | `GEMINI_API_KEY` | — | Google Gemini API key |
 | `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model ID |
+| `GEMINI_MAX_OUTPUT_TOKENS` | `2048` | Maximum Gemini answer tokens |
+| `GEMINI_THINKING_BUDGET` | `0` | Gemini thinking budget for direct grounded answers |
 | `OPENROUTER_API_KEY` | — | OpenRouter API key |
 | `OPENROUTER_MODEL` | `openai/gpt-oss-120b:free` | OpenRouter model ID |
 | `GRAPHDB_URL` | `http://localhost:7200` | GraphDB RDF store |
 | `GRAPHDB_REPOSITORY_ID` | `legal-auditor` | GraphDB repository name |
 | `GATEWAY_ENABLE_LLM_RERANK` | `false` | Enable LLM-based citation re-ranking |
+| `GATEWAY_ARTICLE_EXPLANATION_TIMEOUT_SECONDS` | `180` | Gateway timeout for article-specific LLM answers |
+| `GATEWAY_MAX_CONTEXT_CHUNKS` | `5` | Maximum retrieved chunks sent to the LLM for normal answers |
 | `EMBED_BACKEND` | auto-detect | `embedanything`, `sentence_transformers`, or `deterministic` |
 | `EMBEDDING_MODEL_ID` | `BAAI/bge-m3` | Embedding model |
 

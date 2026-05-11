@@ -11,4 +11,5 @@ pyshacl>=0.25
 python-multipart>=0.0.9
 qdrant-client>=1.9.0
 pypdf>=5.0.0
+pdfplumber>=0.11
 matplotlib>=3.8

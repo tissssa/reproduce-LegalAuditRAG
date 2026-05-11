@@ -252,6 +252,153 @@ def test_query_restricts_citations_to_retrieved_chunks(monkeypatch) -> None:
     ]
 
 
+def test_query_prefers_answer_explicit_citations(monkeypatch) -> None:
+    """
+    If the generated answer explicitly cites a grounded article URL, do not
+    append neighboring retrieved articles that the answer did not cite.
+    """
+
+    from services import gateway_service
+
+    nlu, statuses, rag_resp, _, _ = _make_dummy_pipeline()
+    nlu.jurisdiction = "EU"
+    law_iri = "http://example.org/legalauditor#Law_EU_GDPR"
+    rag_resp.chunks = [
+        RAGChunk(
+            id="gdpr-6",
+            text="Article 6 lawfulness of processing personal data consent contract legal obligation.",
+            provenance=ChunkProvenance(
+                law_iri=law_iri,
+                article_number="6",
+                source_uri=None,
+            ),
+        ),
+        RAGChunk(
+            id="gdpr-10",
+            text="Article 10 processing personal data relating to criminal convictions and offences.",
+            provenance=ChunkProvenance(
+                law_iri=law_iri,
+                article_number="10",
+                source_uri=None,
+            ),
+        ),
+    ]
+
+    def fake_call_llm(user_query, nlu, chunks, law_statuses):
+        return LLMResponse(
+            answer=(
+                "Processing is lawful only when an Article 6 basis applies. "
+                "(Citation: http://example.org/legalauditor#Law_EU_GDPR#art-6)"
+            ),
+            citations=[
+                "http://example.org/legalauditor#Law_EU_GDPR#art-6",
+                "http://example.org/legalauditor#Law_EU_GDPR#art-10",
+            ],
+            validity="tentative",
+            raw_model_info={},
+        )
+
+    monkeypatch.setattr(gateway_service, "call_nlu", lambda req: nlu)
+    monkeypatch.setattr(gateway_service, "call_reasoner", lambda: statuses)
+    monkeypatch.setattr(
+        gateway_service,
+        "call_rag",
+        lambda query, nlu, max_chunks, law_statuses=None, approved_law_iris=None: rag_resp,
+    )
+    monkeypatch.setattr(gateway_service, "call_llm", fake_call_llm)
+    monkeypatch.setattr(
+        gateway_service,
+        "call_validator",
+        lambda user_query, nlu, llm_resp, law_statuses, approved_iris=None: ValidationResult(
+            allowed=True,
+            reasons=[],
+            violated_rules=[],
+        ),
+    )
+    monkeypatch.setattr(
+        gateway_service,
+        "call_audit",
+        lambda user_query, llm_resp, validation, **kwargs: {"hash": "h"},
+    )
+    monkeypatch.setattr(gateway_service, "GATEWAY_SPARQL_GROUNDING", False)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/query",
+        json={
+            "text": "Under GDPR, when is processing of personal data lawful?",
+            "language": "en",
+        },
+    )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["answer"]["citations"] == [
+        "http://example.org/legalauditor#Law_EU_GDPR#art-6"
+    ]
+
+
+def test_answer_explicit_citations_keep_parenthesized_article_ids() -> None:
+    """
+    HIPAA/HITECH article IDs such as 1177(a) are part of the citation URL, not
+    prose punctuation.
+    """
+
+    from services import gateway_service
+
+    gdpr = "http://example.org/legalauditor#Law_EU_GDPR"
+    hitech = "http://example.org/legalauditor#Law_US_HIPAA_HITECH_2009"
+    chunks = [
+        RAGChunk(
+            id="gdpr-9",
+            text="Article 9 special categories of personal data and explicit consent.",
+            provenance=ChunkProvenance(law_iri=gdpr, article_number="9"),
+        ),
+        RAGChunk(
+            id="gdpr-4",
+            text="Article 4 defines consent.",
+            provenance=ChunkProvenance(law_iri=gdpr, article_number="4"),
+        ),
+        RAGChunk(
+            id="hitech-1177-a",
+            text="Section 1177(a) covers wrongful disclosure of individually identifiable health information.",
+            provenance=ChunkProvenance(law_iri=hitech, article_number="1177(a)"),
+        ),
+        RAGChunk(
+            id="hitech-13407",
+            text="Section 13407 covers breach notification for personal health records.",
+            provenance=ChunkProvenance(law_iri=hitech, article_number="13407"),
+        ),
+    ]
+    llm_response = LLMResponse(
+        answer=(
+            f"GDPR uses explicit consent ({gdpr}#art-9) and defines consent "
+            f"({gdpr}#art-4). HIPAA/HITECH includes wrongful disclosure "
+            f"({hitech}#art-1177(a)) and breach notification ({hitech}#art-13407)."
+        ),
+        citations=[
+            f"{gdpr}#art-9",
+            f"{gdpr}#art-4",
+            f"{hitech}#art-13407",
+        ],
+        validity="tentative",
+        raw_model_info={},
+    )
+
+    scoped = gateway_service._enforce_citation_scope(
+        chunks,
+        llm_response,
+        "Compare consent under GDPR with HIPAA health information protections.",
+    )
+
+    assert scoped.citations == [
+        f"{gdpr}#art-9",
+        f"{gdpr}#art-4",
+        f"{hitech}#art-1177(a)",
+        f"{hitech}#art-13407",
+    ]
+
+
 def test_article_lookup_about_uses_article_level_citation_and_avoids_subchunk_dup(monkeypatch) -> None:
     """
     Article lookup "about" queries should produce concise output and cite the

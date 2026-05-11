@@ -107,13 +107,18 @@ def merge_law_graph_into_ontology(ontology_path: Path, law_graph: Graph) -> None
     """
     Merge a law graph into the main ontology file.
 
-    This helper loads the existing ontology, adds the new triples, and
-    serializes it back to Turtle. RDFLib's set semantics ensure duplicate
-    triples are ignored.
+    All existing triples whose subject IRI appears in the incoming graph are
+    removed first (delete-before-insert).  This ensures a re-commit replaces
+    stale predicates (e.g. outdated textContent) rather than accumulating them,
+    and clears any previously asserted isSupersededBy triples for those subjects
+    that are no longer present in the new graph.
     """
 
     base = Graph()
     base.parse(ontology_path.as_posix(), format="turtle")
+
+    for subject in {s for s, _, _ in law_graph if isinstance(s, URIRef)}:
+        base.remove((subject, None, None))
 
     for triple in law_graph:
         base.add(triple)

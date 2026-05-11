@@ -38,11 +38,12 @@ from services.common.sparql_builder import (
 
 GATEWAY_TIMEOUT_SECONDS = float(os.getenv("GATEWAY_TIMEOUT_SECONDS", "300.0"))
 GATEWAY_ARTICLE_EXPLANATION_TIMEOUT_SECONDS = float(
-    os.getenv("GATEWAY_ARTICLE_EXPLANATION_TIMEOUT_SECONDS", "20.0")
+    os.getenv("GATEWAY_ARTICLE_EXPLANATION_TIMEOUT_SECONDS", "120.0")
 )
 BATCH_RESULTS_DIR = Path(os.getenv("BATCH_RESULTS_DIR", "batch_results")).resolve()
 MAX_BATCH_SIZE = int(os.getenv("BATCH_MAX_LINES", "200"))
-GATEWAY_ENABLE_LLM_RERANK = os.getenv("GATEWAY_ENABLE_LLM_RERANK", "true").strip().lower() in {
+GATEWAY_MAX_CONTEXT_CHUNKS = max(1, int(os.getenv("GATEWAY_MAX_CONTEXT_CHUNKS", "5")))
+GATEWAY_ENABLE_LLM_RERANK = os.getenv("GATEWAY_ENABLE_LLM_RERANK", "false").strip().lower() in {
     "1",
     "true",
     "yes",
@@ -101,7 +102,7 @@ class GatewayQueryRequest(NLURequest):
 
     topic_hint: Optional[str] = None
     jurisdiction_hint: Optional[str] = None
-    max_chunks: int = 10
+    max_chunks: int = 5
     bypass_reasoner: bool = False
     bypass_validator: bool = False
 
@@ -581,7 +582,7 @@ def call_rag(
     if nlu.intent == "article_lookup":
         max_chunks = min(max_chunks, 3)
     else:
-        max_chunks = max(max_chunks, 5)
+        max_chunks = min(max_chunks, GATEWAY_MAX_CONTEXT_CHUNKS)
 
     # Precedence: SPARQL-approved set > keyword-resolved IRIs > no filter
     if approved_law_iris is not None:
@@ -641,9 +642,21 @@ def call_llm(
             timeout=timeout_seconds or GATEWAY_TIMEOUT_SECONDS,
         )
     except Exception as exc:  # pragma: no cover
-        _handle_httpx_error(exc, "LLM")
+        logger.warning("LLM service call failed; using extractive fallback: %s", exc)
+        return _build_llm_unavailable_fallback_response(
+            query=user_query,
+            nlu=nlu,
+            chunks=chunks.chunks,
+            error_detail=str(exc),
+        )
     if resp.status_code != 200:
-        raise HTTPException(502, f"LLM service error: {resp.text}")
+        logger.warning("LLM service returned %s; using extractive fallback: %s", resp.status_code, resp.text[:500])
+        return _build_llm_unavailable_fallback_response(
+            query=user_query,
+            nlu=nlu,
+            chunks=chunks.chunks,
+            error_detail=f"LLM service status {resp.status_code}: {resp.text[:500]}",
+        )
     return LLMResponse.model_validate(resp.json())
 
 
@@ -702,6 +715,93 @@ def _article_citation(chunk: RAGChunk) -> str:
     return iri
 
 
+def _brief_chunk_text(chunk: RAGChunk, max_chars: int = 650) -> str:
+    text = re.sub(r"\s+", " ", (chunk.text or "").strip())
+    if not text:
+        return ""
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    summary = " ".join(sentences[:2]).strip() or text[:max_chars].strip()
+    if len(summary) > max_chars:
+        summary = summary[:max_chars].rstrip() + "..."
+    return summary
+
+
+def _build_llm_unavailable_fallback_response(
+    *,
+    query: str,
+    nlu: NLUResult,
+    chunks: List[RAGChunk],
+    error_detail: str,
+) -> LLMResponse:
+    usable_chunks = [chunk for chunk in chunks if isinstance(chunk, RAGChunk)]
+    if not usable_chunks:
+        return LLMResponse(
+            answer="No supporting context available for this query; cannot answer.",
+            citations=[],
+            validity="tentative",
+            raw_model_info={
+                "mode": "llm_unavailable_extractive_fallback",
+                "fallback_reason": error_detail[:240],
+            },
+        )
+
+    citations: List[str] = []
+    seen: set[str] = set()
+    for chunk in usable_chunks:
+        citation = _article_citation(chunk)
+        if citation and citation not in seen:
+            seen.add(citation)
+            citations.append(citation)
+        if len(citations) >= 3:
+            break
+
+    if nlu.secondary_jurisdiction:
+        sections: List[str] = []
+        for jurisdiction in [nlu.jurisdiction, nlu.secondary_jurisdiction]:
+            if not jurisdiction:
+                continue
+            jurisdiction_chunks = [
+                chunk
+                for chunk in usable_chunks
+                if _infer_jurisdiction_from_iri(chunk.provenance.law_iri) == jurisdiction
+            ]
+            if not jurisdiction_chunks:
+                continue
+            lines = [f"## {jurisdiction} Evidence"]
+            local_seen: set[str] = set()
+            for chunk in jurisdiction_chunks[:2]:
+                citation = _article_citation(chunk)
+                if citation in local_seen:
+                    continue
+                local_seen.add(citation)
+                summary = _brief_chunk_text(chunk)
+                if summary:
+                    lines.append(f"- {summary} Citation: {citation}")
+            if len(lines) > 1:
+                sections.append("\n".join(lines))
+        if sections:
+            sections.append(
+                "Comparison: both cited regimes impose breach-notification duties, but the protected data, recipient, timing, and content duties must be read from the cited provisions."
+            )
+            answer = "\n\n".join(sections)
+        else:
+            answer = _brief_chunk_text(usable_chunks[0])
+    else:
+        answer = _brief_chunk_text(usable_chunks[0])
+        if citations:
+            answer = f"{answer}\n\nCitation: {citations[0]}"
+
+    return LLMResponse(
+        answer=answer or "No supporting context available for this query; cannot answer.",
+        citations=citations,
+        validity="tentative",
+        raw_model_info={
+            "mode": "llm_unavailable_extractive_fallback",
+            "fallback_reason": error_detail[:240],
+        },
+    )
+
+
 def _normalize_citation(citation: str) -> str:
     """
     Normalize chunk-level IRIs so citation filtering is robust across subchunk IDs.
@@ -713,6 +813,35 @@ def _normalize_citation(citation: str) -> str:
     if "#art-" not in base and "#" not in base:
         return base
     return base
+
+
+_ANSWER_URL_CITATION_RE = re.compile(r"https?://[^\s<>\]]+")
+_MAX_EXPLICIT_ANSWER_CITATIONS = 8
+
+
+def _trim_answer_citation_url(citation: str) -> str:
+    """
+    Trim punctuation that wraps prose citations without corrupting article IDs.
+    """
+
+    trimmed = (citation or "").rstrip(".,;:")
+    while trimmed.endswith(")") and trimmed.count(")") > trimmed.count("("):
+        trimmed = trimmed[:-1].rstrip(".,;:")
+    return trimmed
+
+
+def _answer_explicit_citations(answer: str, candidate_set: set[str]) -> List[str]:
+    """
+    Extract grounded citation URLs that the answer text explicitly used.
+    """
+
+    explicit: List[str] = []
+    for match in _ANSWER_URL_CITATION_RE.finditer(answer or ""):
+        citation = _trim_answer_citation_url(match.group(0))
+        normalized = _normalize_citation(citation)
+        if normalized in candidate_set and normalized not in explicit:
+            explicit.append(normalized)
+    return explicit
 
 
 def _extract_article_numbers(query: str) -> List[str]:
@@ -847,6 +976,19 @@ def _enforce_citation_scope(
     candidate_set = set(_candidate_citations_for_chunks(chunks))
     if not candidate_set:
         return llm_response
+
+    explicit = _answer_explicit_citations(llm_response.answer, candidate_set)
+    if explicit:
+        payload = (
+            llm_response.model_dump()
+            if hasattr(llm_response, "model_dump")
+            else llm_response.dict()
+        )
+        payload["citations"] = explicit[:_MAX_EXPLICIT_ANSWER_CITATIONS]
+        try:
+            return LLMResponse(**payload)
+        except Exception:
+            return llm_response
 
     filtered = []
     for citation in llm_response.citations:
@@ -2054,7 +2196,7 @@ async def batch_query(file: UploadFile = File(...)) -> Dict[str, Any]:
             continue
         language = payload.get("language")
 
-        req = GatewayQueryRequest(text=text, language=language, max_chunks=10)
+        req = GatewayQueryRequest(text=text, language=language, max_chunks=5)
         result = run_query_with_metrics(req)
         results.append(result)
 

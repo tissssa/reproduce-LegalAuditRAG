@@ -96,6 +96,88 @@ def test_extract_handles_us_section_style_headings() -> None:
     assert article.title.lower().startswith("section 1")
 
 
+def test_extract_handles_unknown_law_section_headings() -> None:
+    text = (
+        "Cybersecurity Compliance Act\n"
+        "SECTION 12. Incident reporting.\n"
+        "A regulated entity shall report material incidents within 72 hours.\n"
+        "Sec. 13. Records.\n"
+        "A regulated entity shall maintain compliance records.\n"
+    )
+
+    laws = extract_laws_and_articles(text, jurisdiction_hint=None, law_id="CYBER_ACT")
+
+    assert len(laws) == 1
+    assert laws[0].country_code == "UNK"
+    assert laws[0].law_id == "CYBER_ACT"
+    assert [a.article_number for a in laws[0].articles] == ["12", "13"]
+    assert laws[0].articles[0].title.startswith("SECTION 12")
+    assert "72 hours" in laws[0].articles[0].text
+
+
+def test_extract_skips_table_of_contents_section_entries() -> None:
+    text = (
+        "PUBLIC LAW 104-191\n"
+        "TABLE OF CONTENTS\n"
+        "Sec. 101. Through the Employee Retirement Income Security Act.\n"
+        "Sec. 102. Limitations on preexisting condition exclusions.\n"
+        "Sec. 103. Guaranteed renewability in multiemployer plans.\n"
+        "TITLE I - HEALTH CARE ACCESS\n"
+        "SEC. 101. Portability of health coverage.\n"
+        "(a) IN GENERAL.--The Act is amended to improve portability of health coverage.\n"
+    )
+
+    laws = extract_laws_and_articles(text, jurisdiction_hint="US_HIPAA", law_id="HIPAA_1996")
+
+    assert len(laws) == 1
+    assert [article.article_number for article in laws[0].articles] == ["101"]
+    article = laws[0].articles[0]
+    assert article.title.startswith("TITLE I")
+    assert "IN GENERAL" in article.text
+    assert "Sec. 102" not in article.text
+
+
+def test_extract_skips_wrapped_article_cross_references() -> None:
+    text = (
+        "REGULATION (EU) 2016/679\n"
+        "Article 32 Security of processing\n"
+        "The controller shall implement appropriate measures.\n"
+        "The Board may issue guidance pursuant to Article 33\n"
+        "(1) and (2) and for the particular circumstances in which a controller "
+        "is required to notify a personal data breach.\n"
+        "Article 33 Notification of a personal data breach to the supervisory authority\n"
+        "1. In the case of a personal data breach, the controller shall notify "
+        "the supervisory authority without undue delay.\n"
+        "Article 34, as well as Article 5 in so far as its provisions correspond to rights.\n"
+        "Article 34 Communication of a personal data breach to the data subject\n"
+        "1. When the personal data breach is likely to result in a high risk, "
+        "the controller shall communicate the breach to the data subject.\n"
+    )
+
+    laws = extract_laws_and_articles(text, jurisdiction_hint="EU", law_id="GDPR")
+    articles = {article.article_number: article for article in laws[0].articles}
+
+    assert set(articles) == {"32", "33", "34"}
+    assert articles["33"].title.startswith("Article 33 - Notification")
+    assert "supervisory authority without undue delay" in articles["33"].text
+    assert articles["34"].title.startswith("Article 34 - Communication")
+
+
+def test_extract_skips_lowercase_roman_word_fragments() -> None:
+    text = (
+        "REGULATION (EU) 2016/679\n"
+        "Article 40 Codes of conduct\n"
+        "Controllers may use approved codes of conduct.\n"
+        "Article m ay also be adhered to by controllers outside the Union.\n"
+        "Article 41 Monitoring of approved codes of conduct\n"
+        "The monitoring body shall have appropriate expertise.\n"
+    )
+
+    laws = extract_laws_and_articles(text, jurisdiction_hint="EU", law_id="GDPR")
+
+    assert [article.article_number for article in laws[0].articles] == ["40", "41"]
+
+
 def test_extract_does_not_treat_words_as_section_numbers() -> None:
     text = (
         "HITECH Act\n"

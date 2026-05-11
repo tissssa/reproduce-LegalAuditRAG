@@ -9,7 +9,7 @@ from services.common.ingestion_graphdb import (
 )
 
 
-def test_law_graph_to_sparql_builds_insert_data_with_named_graph() -> None:
+def test_law_graph_to_sparql_builds_delete_insert_with_named_graph() -> None:
     g = Graph()
     ex = Namespace("http://example.org/legalauditor#")
     s = ex["Law_Test"]
@@ -19,9 +19,12 @@ def test_law_graph_to_sparql_builds_insert_data_with_named_graph() -> None:
 
     sparql = law_graph_to_sparql(g, graph_iri="http://example.org/legalauditor/ingested")
 
+    assert "DELETE" in sparql
     assert "INSERT DATA" in sparql
     assert "GRAPH <http://example.org/legalauditor/ingested>" in sparql
     assert "<http://example.org/legalauditor#Law_Test>" in sparql
+    # Subject IRI must appear in the FILTER clause for the delete step.
+    assert "FILTER" in sparql
 
 
 def test_push_law_graph_to_graphdb_uses_expected_url_and_headers(monkeypatch) -> None:

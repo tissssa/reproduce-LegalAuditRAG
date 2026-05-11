@@ -58,6 +58,50 @@ def test_pdf_extraction_falls_back_to_pypdf(monkeypatch) -> None:
     assert ingestion_service._extract_pdf_text(b"%PDF-1.4", "hipaa.pdf") == "HIPAA extracted text"
 
 
+def test_pdf_extraction_rejects_cid_glyph_output(monkeypatch) -> None:
+    cid_text = "(cid:80)(cid:85)(cid:66)(cid:76)(cid:73)(cid:67)" * 40
+
+    monkeypatch.setattr(
+        ingestion_service,
+        "_extract_pdf_text_with_pdfplumber",
+        lambda raw_bytes: cid_text,
+    )
+    monkeypatch.setattr(
+        ingestion_service,
+        "_extract_pdf_text_with_pypdf",
+        lambda raw_bytes: cid_text,
+    )
+    monkeypatch.setattr(
+        ingestion_service,
+        "_extract_pdf_text_with_docling",
+        lambda raw_bytes, filename: cid_text,
+    )
+
+    try:
+        ingestion_service._extract_pdf_text(b"%PDF-1.4", "encoded.pdf")
+    except RuntimeError as exc:
+        assert "CID glyph codes" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("CID glyph extraction should fail")
+
+
+def test_pdf_extraction_falls_back_after_cid_glyph_output(monkeypatch) -> None:
+    cid_text = "(cid:80)(cid:85)(cid:66)(cid:76)(cid:73)(cid:67)" * 40
+
+    monkeypatch.setattr(
+        ingestion_service,
+        "_extract_pdf_text_with_pdfplumber",
+        lambda raw_bytes: cid_text,
+    )
+    monkeypatch.setattr(
+        ingestion_service,
+        "_extract_pdf_text_with_pypdf",
+        lambda raw_bytes: "PUBLIC LAW 104-191\nSECTION 1. Short title.",
+    )
+
+    assert "SECTION 1" in ingestion_service._extract_pdf_text(b"%PDF-1.4", "hipaa.pdf")
+
+
 def test_derive_law_id_prefers_hitech_before_generic_hipaa() -> None:
     req = ingestion_service.UploadRequest(
         text=(
@@ -81,6 +125,28 @@ def test_derive_law_id_keeps_hipaa_1996_for_original_hipaa() -> None:
     )
 
     assert ingestion_service._derive_law_id_for_session("s1", req) == "HIPAA_1996"
+
+
+def test_derive_law_id_normalizes_hippa_filename_when_text_is_unreadable() -> None:
+    req = ingestion_service.UploadRequest(
+        text="(cid:80)(cid:85)(cid:66)(cid:76)(cid:73)(cid:67)" * 20,
+        jurisdiction_hint="US_HIPAA",
+        language="en",
+        file_path="/app/data/docs/US_HIPAA_Hippa_1996_20260507T102841Z.txt",
+    )
+
+    assert ingestion_service._derive_law_id_for_session("s1", req) == "HIPAA_1996"
+
+
+def test_derive_generic_law_id_strips_storage_prefix_and_timestamp() -> None:
+    req = ingestion_service.UploadRequest(
+        text="Section 1 This law establishes general compliance duties.",
+        jurisdiction_hint="KSA",
+        language="en",
+        file_path="/app/data/docs/KSA_Cybersecurity_Law_2026_20260507T102841Z.txt",
+    )
+
+    assert ingestion_service._derive_law_id_for_session("s1", req) == "CYBERSECURITY_LAW_2026"
 
 
 def test_ingestion_verification_rejects_invalid_article_number() -> None:
@@ -138,6 +204,110 @@ def test_prepare_extracted_laws_drops_heading_only_articles() -> None:
 
     assert len(cleaned) == 1
     assert [article.article_number for article in cleaned[0].articles] == ["101"]
+
+
+def test_prepare_extracted_laws_deduplicates_same_article_number() -> None:
+    toc_article = ExtractedArticle(
+        country_code="US_HIPAA",
+        law_id="HIPAA_1996",
+        article_number="101",
+        title="Sec. 101 - Through the Employee Retirement Income Security Act",
+        text="Sec. 701. Increased portability through limitation on exclusions.",
+        topics=[],
+    )
+    real_article = ExtractedArticle(
+        country_code="US_HIPAA",
+        law_id="HIPAA_1996",
+        article_number="101",
+        title="SEC. 101 - Portability of health coverage",
+        text=(
+            "(a) IN GENERAL.--The Act is amended to improve portability of "
+            "health coverage for protected health information."
+        ),
+        topics=[],
+    )
+    law = ExtractedLaw(
+        country_code="US_HIPAA",
+        law_id="HIPAA_1996",
+        title="HIPAA 1996",
+        articles=[toc_article, real_article],
+    )
+
+    cleaned = ingestion_service._prepare_extracted_laws_for_ingestion([law], real_article.text)
+
+    assert len(cleaned) == 1
+    assert len(cleaned[0].articles) == 1
+    assert cleaned[0].articles[0].title == real_article.title
+    assert cleaned[0].articles[0].text == real_article.text
+
+
+def test_verification_rejects_duplicate_article_numbers() -> None:
+    law = ExtractedLaw(
+        country_code="US_HIPAA",
+        law_id="HIPAA_1996",
+        title="HIPAA 1996",
+        articles=[
+            ExtractedArticle(
+                country_code="US_HIPAA",
+                law_id="HIPAA_1996",
+                article_number="101",
+                title="SEC. 101",
+                text="First body.",
+                topics=[],
+            ),
+            ExtractedArticle(
+                country_code="US_HIPAA",
+                law_id="HIPAA_1996",
+                article_number="101",
+                title="SEC. 101 duplicate",
+                text="Second body.",
+                topics=[],
+            ),
+        ],
+    )
+
+    try:
+        ingestion_service._verify_extracted_laws_for_ingestion([law], "source")
+    except HTTPException as exc:
+        assert exc.status_code == 422
+        assert "duplicates article_number" in exc.detail["issues"][0]
+    else:  # pragma: no cover
+        raise AssertionError("Duplicate article numbers should fail verification")
+
+
+def test_prepare_extracted_laws_skips_llm_split_for_quoted_nested_sections(monkeypatch) -> None:
+    text = (
+        "(a) IN GENERAL.--The Act is amended by inserting the following:\n"
+        "``SEC. 701. Increased portability through limitation on exclusions.\n"
+        "A group health plan shall comply with this section.''\n"
+    )
+    law = ExtractedLaw(
+        country_code="US_HIPAA",
+        law_id="HIPAA_1996",
+        title="HIPAA 1996",
+        articles=[
+            ExtractedArticle(
+                country_code="US_HIPAA",
+                law_id="HIPAA_1996",
+                article_number="101",
+                title="SEC. 101 - Portability of health coverage",
+                text=text,
+                topics=[],
+            )
+        ],
+    )
+    monkeypatch.setenv("INGESTION_LLM_SPLIT_ENABLED", "true")
+    monkeypatch.setenv("INGESTION_LLM_SPLIT_THRESHOLD", "20")
+
+    def fail_split(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("quoted nested sections should not invoke LLM split")
+
+    monkeypatch.setattr(ingestion_service, "_split_merged_article_with_llm", fail_split)
+
+    cleaned = ingestion_service._prepare_extracted_laws_for_ingestion([law], text)
+
+    assert len(cleaned) == 1
+    assert cleaned[0].articles[0].article_number == "101"
 
 
 def test_prepare_extracted_laws_repairs_empty_article_with_llm(monkeypatch) -> None:
@@ -542,8 +712,12 @@ def test_commit_with_explicit_supersedes_deletes_old_vectors(monkeypatch) -> Non
     assert superseded_iri in deleted_iris
 
 
-def test_commit_with_amendment_text_cue_deletes_old_vectors(monkeypatch) -> None:
-    """Text amendment cue triggers detect_amendment_superseded_iris and deletes old vectors."""
+def test_commit_without_hints_does_not_delete_any_vectors(monkeypatch) -> None:
+    """Amendment cue words in text must NOT trigger superseded-vector deletion.
+
+    isSupersededBy is an authoritative SWRL-reasoner input and must only be
+    asserted through explicit CommitHints, never through keyword scanning.
+    """
     client = TestClient(ingestion_service.app)
 
     amendment_text = "Article 1 This regulation supersedes PDPL and sets new requirements."
@@ -579,8 +753,10 @@ def test_commit_with_amendment_text_cue_deletes_old_vectors(monkeypatch) -> None
 
     resp = client.post(f"/commit/{session_id}")
     assert resp.status_code == 200
-    pdpl_iri = "http://example.org/legalauditor#Law_KSA_PDPL_2023"
-    assert pdpl_iri in deleted_iris
+    # Re-indexing may delete stale vectors for the newly ingested law itself,
+    # but amendment cue words must not delete an older law unless explicit
+    # CommitHints name it.
+    assert "http://example.org/legalauditor#Law_KSA_PDPL_2023" not in deleted_iris
 
 
 def test_superseded_vectors_deleted_after_upsert(monkeypatch) -> None:

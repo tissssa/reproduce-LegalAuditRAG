@@ -239,14 +239,22 @@ def build_status_insert_query(
     graph_iri: str,
 ) -> str:
     """
-    Construct a SPARQL INSERT DATA query for law statuses.
+    Construct a SPARQL Update that replaces all law statuses in the status graph.
 
-    The query targets a named graph (`graph_iri`) to avoid overwriting the
-    original ontology graph in GraphDB.
+    Uses DELETE+INSERT to prevent stale status triples from accumulating across
+    refreshes (e.g. a law transitioning from Active to Superseded would otherwise
+    retain both triples). The status named graph is exclusively owned by the
+    reasoner so clearing it entirely before inserting is safe.
     """
 
     lines = [
         f"PREFIX : <{base_iri}>",
+        "DELETE {",
+        f"  GRAPH <{graph_iri}> {{ ?s :hasStatus ?o . }}",
+        "}",
+        "WHERE {",
+        f"  GRAPH <{graph_iri}> {{ ?s :hasStatus ?o . }}",
+        "} ;",
         "INSERT DATA {",
         f"  GRAPH <{graph_iri}> {{",
     ]

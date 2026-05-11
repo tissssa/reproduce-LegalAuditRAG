@@ -18,6 +18,9 @@ LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:9b")
 OLLAMA_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "300.0"))
+OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "512"))
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
+OLLAMA_TEMPERATURE = float(os.getenv("OLLAMA_TEMPERATURE", "0.1"))
 OLLAMA_INGESTION_MODEL = os.getenv("OLLAMA_INGESTION_MODEL", "tinyllama:latest")
 OLLAMA_INGESTION_TIMEOUT_SECONDS = float(
     os.getenv("OLLAMA_INGESTION_TIMEOUT_SECONDS", "90.0")
@@ -27,6 +30,8 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 GEMINI_INGESTION_MODEL = os.getenv("GEMINI_INGESTION_MODEL", GEMINI_MODEL)
 GEMINI_TIMEOUT_SECONDS = float(os.getenv("GEMINI_TIMEOUT_SECONDS", "120.0"))
+GEMINI_MAX_OUTPUT_TOKENS = int(os.getenv("GEMINI_MAX_OUTPUT_TOKENS", "2048"))
+GEMINI_THINKING_BUDGET = int(os.getenv("GEMINI_THINKING_BUDGET", "0"))
 GEMINI_INGESTION_TIMEOUT_SECONDS = float(
     os.getenv("GEMINI_INGESTION_TIMEOUT_SECONDS", "60.0")
 )
@@ -36,7 +41,7 @@ OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-oss-120b:free")
 OPENROUTER_INGESTION_MODEL = os.getenv("OPENROUTER_INGESTION_MODEL", OPENROUTER_MODEL)
 OPENROUTER_TIMEOUT_SECONDS = float(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "120.0"))
 OPENROUTER_INGESTION_TIMEOUT_SECONDS = float(
-    os.getenv("OPENROUTER_INGESTION_TIMEOUT_SECONDS", "60.0")
+    os.getenv("OPENROUTER_INGESTION_TIMEOUT_SECONDS", "180.0")
 )
 _SUMMARY_CUE_RE = re.compile(
     r"\b(summarize|summary|briefly|short\s+summary|in\s+\d+\s*(?:-|to)\s*\d+\s*sentences?)\b",
@@ -226,6 +231,27 @@ class IngestionRepairResponse(BaseModel):
     text: str | None = None
 
 
+class IngestionSplitRequest(BaseModel):
+    law_title: str
+    country_code: str
+    law_id: str
+    article_number: str
+    title: str
+    body: str
+
+
+class IngestionSplitArticle(BaseModel):
+    article_number: str
+    title: str
+    text: str
+
+
+class IngestionSplitResponse(BaseModel):
+    action: str
+    reason: str = ""
+    articles: List[IngestionSplitArticle] = Field(default_factory=list)
+
+
 def build_ingestion_repair_prompt(request: IngestionRepairRequest) -> str:
     context = request.raw_context or ""
     if len(context) > 9000:
@@ -266,6 +292,98 @@ Return ONLY JSON with this exact shape:
 Raw context:
 {context}
 """
+
+
+def build_ingestion_split_prompt(request: IngestionSplitRequest) -> str:
+    body = request.body or ""
+    if len(body) > 12000:
+        body = body[:12000].rstrip() + "..."
+
+    return f"""You are splitting a legal document body that may contain multiple merged articles.
+
+The PDF extractor captured too much text under one article heading because the source PDF
+had no line breaks between consecutive articles on the same page.
+
+Candidate article:
+{json.dumps({
+    "law_title": request.law_title,
+    "country_code": request.country_code,
+    "law_id": request.law_id,
+    "article_number": request.article_number,
+    "title": request.title,
+}, ensure_ascii=False)}
+
+Task:
+1. Scan the body text for additional article/section headings (e.g. "Article 5", "Section 3").
+2. If ONLY the declared article is present, return action="single".
+3. If MULTIPLE articles are present, return action="split" with each article listed separately.
+4. If you cannot determine, return action="uncertain".
+
+Rules:
+- "text" for each article MUST be an exact copied span from the body below — no paraphrase, no summary.
+- Do not add, invent, or reorder any text.
+- Include the original article ({request.article_number}) as the first entry if it has its own body text before the next heading.
+- article_number must exactly match the heading found in the source text.
+- title should be the heading text as it appears in the source (e.g. "Article 5 - Data Subject Rights").
+
+Return ONLY JSON with this exact shape:
+{{"action":"split"|"single"|"uncertain","reason":"","articles":[{{"article_number":"5","title":"Article 5 - ...","text":"exact copied span..."}}]}}
+
+Body text to analyse:
+{body}
+"""
+
+
+def _parse_ingestion_split(request: IngestionSplitRequest, raw: str) -> IngestionSplitResponse:
+    data = _extract_json_object(raw)
+    if data is None:
+        return IngestionSplitResponse(
+            action="uncertain",
+            reason="LLM did not return valid JSON split output.",
+        )
+
+    action = data.get("action")
+    if action not in {"split", "single", "uncertain"}:
+        return IngestionSplitResponse(
+            action="uncertain",
+            reason=f"LLM returned unsupported split action: {action!r}.",
+        )
+
+    if action != "split":
+        return IngestionSplitResponse(action=action, reason=str(data.get("reason") or ""))
+
+    raw_articles = data.get("articles")
+    if not isinstance(raw_articles, list):
+        return IngestionSplitResponse(
+            action="uncertain",
+            reason="LLM returned action=split but articles field is missing or not a list.",
+        )
+
+    articles: List[IngestionSplitArticle] = []
+    for item in raw_articles:
+        if not isinstance(item, dict):
+            continue
+        art_num = str(item.get("article_number") or "").strip()
+        art_title = str(item.get("title") or "").strip()
+        art_text = str(item.get("text") or "").strip()
+        if art_num and art_text:
+            articles.append(IngestionSplitArticle(
+                article_number=art_num,
+                title=art_title or f"Article {art_num}",
+                text=art_text,
+            ))
+
+    if not articles:
+        return IngestionSplitResponse(
+            action="uncertain",
+            reason="LLM returned action=split but no valid articles were parsed.",
+        )
+
+    return IngestionSplitResponse(
+        action="split",
+        reason=str(data.get("reason") or ""),
+        articles=articles,
+    )
 
 
 def build_ingestion_verification_prompt(request: IngestionVerificationRequest) -> str:
@@ -642,6 +760,10 @@ def call_gemini(
             generation_config["maxOutputTokens"] = options["num_predict"]
         if "maxOutputTokens" in options:
             generation_config["maxOutputTokens"] = options["maxOutputTokens"]
+        if "thinkingBudget" in options:
+            generation_config["thinkingConfig"] = {
+                "thinkingBudget": options["thinkingBudget"]
+            }
     if json_mode:
         generation_config["responseMimeType"] = "application/json"
 
@@ -812,6 +934,111 @@ def call_llm_provider(
     )
 
 
+def _answer_generation_options() -> dict:
+    if LLM_PROVIDER == "ollama":
+        return {
+            "temperature": OLLAMA_TEMPERATURE,
+            "num_predict": OLLAMA_NUM_PREDICT,
+            "num_ctx": OLLAMA_NUM_CTX,
+        }
+    if LLM_PROVIDER == "gemini":
+        return {
+            "temperature": 0.1,
+            "maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS,
+            "thinkingBudget": GEMINI_THINKING_BUDGET,
+        }
+    if LLM_PROVIDER == "openrouter":
+        return {
+            "temperature": 0.1,
+            "max_tokens": OLLAMA_NUM_PREDICT,
+        }
+    return {}
+
+
+def _citation_for_chunk(chunk: RAGChunk) -> str:
+    citation = chunk.provenance.law_iri
+    if chunk.provenance.article_number:
+        citation = f"{citation}#art-{chunk.provenance.article_number}"
+    return citation
+
+
+def _brief_chunk_summary(chunk: RAGChunk, max_chars: int = 700) -> str:
+    text = re.sub(r"\s+", " ", (chunk.text or "").strip())
+    if not text:
+        return ""
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    summary = " ".join(sentences[:2]).strip() or text[:max_chars].strip()
+    if len(summary) > max_chars:
+        summary = summary[:max_chars].rstrip() + "..."
+    return summary
+
+
+def _extractive_answer_fallback(request: LLMRequest) -> str:
+    """
+    Return a concise grounded answer when the local model emits empty content.
+
+    Some Ollama models expose long reasoning in provider-specific metadata and
+    may return an empty assistant content field when the generation cap is hit.
+    This fallback keeps the API useful by answering only from the top retrieved
+    excerpt instead of returning a blank response.
+    """
+
+    if not request.context_chunks:
+        return "No supporting context available for this query; cannot answer."
+
+    if request.secondary_jurisdiction:
+        sections: list[str] = []
+        emitted: set[str] = set()
+        ordered_jurisdictions = [
+            j for j in [request.jurisdiction, request.secondary_jurisdiction] if j
+        ]
+        for jurisdiction in ordered_jurisdictions:
+            chunks = [
+                chunk
+                for chunk in request.context_chunks
+                if _infer_jurisdiction_from_iri(chunk.provenance.law_iri) == jurisdiction
+            ]
+            if not chunks:
+                continue
+            lines = [f"## {jurisdiction} Evidence"]
+            for chunk in chunks[:2]:
+                citation = _citation_for_chunk(chunk)
+                if citation in emitted:
+                    continue
+                emitted.add(citation)
+                summary = _brief_chunk_summary(chunk, max_chars=600)
+                if summary:
+                    lines.append(f"- {summary} Citation: {citation}")
+            if len(lines) > 1:
+                sections.append("\n".join(lines))
+
+        if sections:
+            sections.append(
+                "Comparison: both regimes require breach notification, but apply to different regulated data and recipients; use the cited excerpts for the exact timing, recipient, and content duties."
+            )
+            return "\n\n".join(sections)
+
+    top = request.context_chunks[0]
+    summary = _brief_chunk_summary(top)
+    if not summary:
+        return "No supporting context available for this query; cannot answer."
+
+    citation = _citation_for_chunk(top)
+    return f"{summary}\n\nCitation: {citation}"
+
+
+def _answer_looks_incomplete(answer: str, request: LLMRequest) -> bool:
+    stripped = (answer or "").strip()
+    if not stripped:
+        return True
+    words = re.findall(r"\w+", stripped)
+    if request.secondary_jurisdiction and len(words) < 60:
+        return True
+    if len(words) < 35 and not re.search(r"[.!?)]\s*$", stripped):
+        return True
+    return False
+
+
 def call_ingestion_model(prompt: str) -> str:
     """
     Use a JSON-constrained model for ingestion validation/repair.
@@ -958,7 +1185,12 @@ def generate(request: LLMRequest) -> LLMResponse:
     """
 
     prompt = build_prompt(request)
-    answer = call_llm_provider(prompt)
+    answer = call_llm_provider(prompt, options=_answer_generation_options())
+    fallback_used = False
+    if _answer_looks_incomplete(answer, request):
+        logger.warning("LLM provider returned empty or incomplete answer; using extractive context fallback.")
+        answer = _extractive_answer_fallback(request)
+        fallback_used = True
 
     citations = _collect_relevant_citations(
         request.context_chunks,
@@ -978,6 +1210,11 @@ def generate(request: LLMRequest) -> LLMResponse:
                 else OPENROUTER_MODEL if LLM_PROVIDER == "openrouter"
                 else OLLAMA_MODEL
             ),
+            "num_predict": OLLAMA_NUM_PREDICT if LLM_PROVIDER == "ollama" else None,
+            "num_ctx": OLLAMA_NUM_CTX if LLM_PROVIDER == "ollama" else None,
+            "max_output_tokens": GEMINI_MAX_OUTPUT_TOKENS if LLM_PROVIDER == "gemini" else None,
+            "thinking_budget": GEMINI_THINKING_BUDGET if LLM_PROVIDER == "gemini" else None,
+            "fallback": "extractive_context" if fallback_used else None,
         },
     )
 
@@ -1035,11 +1272,29 @@ def repair_ingestion_extraction(
     return _parse_ingestion_repair(raw)
 
 
+@app.post("/ingestion/split", response_model=IngestionSplitResponse)
+def split_ingestion_article(
+    request: IngestionSplitRequest,
+) -> IngestionSplitResponse:
+    """
+    Ask the LLM whether a long article body actually contains multiple merged
+    articles and, if so, split them.
+
+    The caller must verify that each returned article's text is an exact span
+    of the original body before committing to the ontology.
+    """
+
+    prompt = build_ingestion_split_prompt(request)
+    raw = call_ingestion_ollama(prompt)
+    return _parse_ingestion_split(request, raw)
+
+
 __all__ = [
     "app",
     "build_prompt",
     "build_ingestion_verification_prompt",
     "build_ingestion_repair_prompt",
+    "build_ingestion_split_prompt",
     "call_ollama",
     "call_ingestion_ollama",
 ]

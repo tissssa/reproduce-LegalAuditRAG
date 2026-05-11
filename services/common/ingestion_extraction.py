@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from services.common.ontology_config import (
     JURISDICTION_KEYWORDS,
@@ -87,6 +87,92 @@ def _normalise_newlines(raw_text: str) -> str:
 
     # First collapse CRLF, then standalone CR.
     return raw_text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+_TOC_CUE_RE = re.compile(r"\btable\s+of\s+contents\b", re.IGNORECASE)
+_TOC_ENTRY_LINE_RE = re.compile(
+    r"^\s*[`'\"\[]*(?:Sec\.|Art\.)\s+\d+[A-Za-z]?(?:[.\-]\d+[A-Za-z]?)*\b",
+    re.MULTILINE,
+)
+_SUBSTANTIVE_SECTION_TEXT_RE = re.compile(
+    r"\b(?:shall|must|may|means|requires?|applies|is\s+amended|in\s+general)\b|"
+    r"(?:^|\n)\s*\([a-z]\)\s+",
+    re.IGNORECASE,
+)
+_LOWERCASE_ROMAN_RE = re.compile(r"^[ivxlcdm]+$")
+_CROSS_REFERENCE_SUFFIX_RE = re.compile(
+    r"^(?:[,;:]|\([a-z0-9]+\)|and\b|or\b|as\b|in\s+so\s+far\b)",
+    re.IGNORECASE,
+)
+_CROSS_REFERENCE_BODY_RE = re.compile(
+    r"^\s*(?:\(\d+\)\s+and\b|\([a-z]\)\s+and\b|[,;:]|and\b|or\b)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_toc_article_candidate(
+    *,
+    header_prefix: str,
+    body: str,
+    preceding_text: str,
+) -> bool:
+    """
+    Return True for article/section markers that are table-of-contents entries.
+
+    HIPAA-style public laws often list ``Sec. 101. ...`` entries before the
+    real ``SEC. 101. ...`` body. Treating both as articles creates duplicate
+    ontology IRIs, so we conservatively drop abbreviated TOC entries only when
+    they appear in a nearby table-of-contents region.
+    """
+
+    if not re.match(r"^(?:Sec\.|Art\.)\s+", header_prefix.strip()):
+        return False
+    if not _TOC_CUE_RE.search(preceding_text[-2000:]):
+        return False
+
+    stripped_body = (body or "").strip()
+    if not stripped_body:
+        return True
+
+    toc_entry_count = len(_TOC_ENTRY_LINE_RE.findall(stripped_body))
+    if toc_entry_count >= 2 and len(stripped_body) < 1500:
+        return True
+    if len(stripped_body) < 300 and not _SUBSTANTIVE_SECTION_TEXT_RE.search(stripped_body):
+        return True
+    return False
+
+
+def _looks_like_cross_reference_article_candidate(
+    *,
+    number: str,
+    header_prefix: str,
+    header_suffix: str,
+    body: str,
+) -> bool:
+    """
+    Return True for inline references that line wrapping made look like headings.
+
+    EU PDFs often wrap references such as ``Article 33(1) and (2)`` across
+    lines. The generic heading regex can then see ``Article 33`` as a new
+    article and corrupt the real article during deduplication.
+    """
+
+    if not re.match(r"^(?:Article|Art\.)\s+", header_prefix.strip(), re.IGNORECASE):
+        return False
+
+    stripped_number = (number or "").strip()
+    if _LOWERCASE_ROMAN_RE.match(stripped_number) and stripped_number != stripped_number.upper():
+        return True
+
+    suffix = (header_suffix or "").strip()
+    if suffix and _CROSS_REFERENCE_SUFFIX_RE.match(suffix):
+        return True
+
+    stripped_body = (body or "").strip()
+    if not suffix and stripped_body and _CROSS_REFERENCE_BODY_RE.match(stripped_body):
+        return True
+
+    return False
 
 
 def _split_articles(raw_text: str) -> List[tuple[str, str, Optional[str], str]]:
@@ -189,6 +275,21 @@ def _split_articles(raw_text: str) -> List[tuple[str, str, Optional[str], str]]:
         if suffix_is_body:
             body = f"{header_suffix}\n{body}" if body else header_suffix
         
+        preceding_text = normalised[max(0, match.start() - 2000) : match.start()]
+        if _looks_like_toc_article_candidate(
+            header_prefix=header_prefix,
+            body=body,
+            preceding_text=preceding_text,
+        ):
+            continue
+        if _looks_like_cross_reference_article_candidate(
+            number=number,
+            header_prefix=header_prefix,
+            header_suffix=header_suffix,
+            body=body,
+        ):
+            continue
+
         inferred_title: Optional[str] = None
         for line in body.split("\n"):
             candidate = line.strip()
