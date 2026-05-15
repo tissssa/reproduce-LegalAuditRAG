@@ -175,6 +175,14 @@ class RAGRetrievalRequest(BaseModel):
         le=100,
         description="Maximum number of chunks to retrieve.",
     )
+    disable_ontology_filters: bool = Field(
+        False,
+        description=(
+            "Evaluation-only switch for basic RAG baselines. When true, retrieval "
+            "uses semantic search without topic, jurisdiction, law IRI, article, "
+            "or lifecycle-status filters."
+        ),
+    )
 
 
 class RAGRetrievalResponse(BaseModel):
@@ -270,6 +278,25 @@ class ValidationResult(BaseModel):
     violated_rules: List[str] = Field(
         default_factory=list,
         description="Identifiers for any violated SHACL shapes or policies.",
+    )
+    block_source: Literal[
+        "none",
+        "input_gate",
+        "ontology_reasoner",
+        "validator",
+        "llm_refusal",
+        "fallback",
+    ] = Field(
+        "none",
+        description="Pipeline component that produced a blocking decision.",
+    )
+    detected_risks: List[str] = Field(
+        default_factory=list,
+        description="Risk labels detected upstream and preserved for evaluation attribution.",
+    )
+    input_gate_disabled: bool = Field(
+        False,
+        description="Whether the pre-retrieval input gate was disabled for this request.",
     )
 
 

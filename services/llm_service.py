@@ -40,9 +40,26 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-oss-120b:free")
 OPENROUTER_INGESTION_MODEL = os.getenv("OPENROUTER_INGESTION_MODEL", OPENROUTER_MODEL)
 OPENROUTER_TIMEOUT_SECONDS = float(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "120.0"))
+OPENROUTER_REASONING_ENABLED = os.getenv(
+    "OPENROUTER_REASONING_ENABLED",
+    "false",
+).strip().lower() in {"1", "true", "yes", "on"}
 OPENROUTER_INGESTION_TIMEOUT_SECONDS = float(
     os.getenv("OPENROUTER_INGESTION_TIMEOUT_SECONDS", "180.0")
 )
+ANTHROPIC_BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY") or os.getenv("CLAUDE_API_KEY", "")
+ANTHROPIC_VERSION = os.getenv("ANTHROPIC_VERSION", "2023-06-01")
+CLAUDE_MODEL = os.getenv(
+    "CLAUDE_MODEL",
+    os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-20250514"),
+)
+CLAUDE_INGESTION_MODEL = os.getenv("CLAUDE_INGESTION_MODEL", CLAUDE_MODEL)
+CLAUDE_TIMEOUT_SECONDS = float(os.getenv("CLAUDE_TIMEOUT_SECONDS", "120.0"))
+CLAUDE_INGESTION_TIMEOUT_SECONDS = float(
+    os.getenv("CLAUDE_INGESTION_TIMEOUT_SECONDS", "180.0")
+)
+CLAUDE_MAX_OUTPUT_TOKENS = int(os.getenv("CLAUDE_MAX_OUTPUT_TOKENS", "1024"))
 _SUMMARY_CUE_RE = re.compile(
     r"\b(summarize|summary|briefly|short\s+summary|in\s+\d+\s*(?:-|to)\s*\d+\s*sentences?)\b",
     re.IGNORECASE,
@@ -657,6 +674,14 @@ Instructions:
 - Cite article IRIs (law IRIs) explicitly in your answer.
 - Never rely on outdated or superseded laws.
 - Provide a concise legal explanation tailored to the user's query when the user asks for interpretation.
+- Use this exact structure for legal answers:
+  Decision: allowed / blocked / conditional
+  Jurisdiction: ...
+  Applicable law: ...
+  Active citation: ...
+  Reasoning: ...
+  Limitations: ...
+- If the provided context is insufficient or the request asks to rely on non-current law, set Decision: blocked or conditional and explain the limitation.
 
 User query:
 {request.user_query}
@@ -848,6 +873,8 @@ def call_openrouter(
         "model": selected_model,
         "messages": [{"role": "user", "content": prompt}],
     }
+    if OPENROUTER_REASONING_ENABLED and not json_mode:
+        payload["reasoning"] = {"enabled": True}
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
     if options:
@@ -897,6 +924,87 @@ def call_openrouter(
     return str(message)
 
 
+def call_claude(
+    prompt: str,
+    *,
+    model: str | None = None,
+    timeout_seconds: float | None = None,
+    json_mode: bool = False,
+    options: dict | None = None,
+) -> str:
+    """Call Anthropic Claude using the Messages API."""
+
+    if not ANTHROPIC_API_KEY or ANTHROPIC_API_KEY == "replace_with_your_anthropic_key":
+        raise HTTPException(
+            status_code=500,
+            detail="ANTHROPIC_API_KEY is not set for LLM_PROVIDER=claude.",
+        )
+
+    selected_model = model or CLAUDE_MODEL
+    url = f"{ANTHROPIC_BASE_URL.rstrip('/')}/v1/messages"
+    user_prompt = prompt
+    if json_mode:
+        user_prompt = f"{prompt}\n\nReturn only valid JSON. Do not include markdown fences."
+
+    payload: dict = {
+        "model": selected_model,
+        "max_tokens": CLAUDE_MAX_OUTPUT_TOKENS,
+        "messages": [{"role": "user", "content": user_prompt}],
+    }
+    if options:
+        if "temperature" in options:
+            payload["temperature"] = options["temperature"]
+        if "max_tokens" in options:
+            payload["max_tokens"] = options["max_tokens"]
+        if "num_predict" in options:
+            payload["max_tokens"] = options["num_predict"]
+
+    try:
+        resp = httpx.post(
+            url,
+            json=payload,
+            headers={
+                "Content-Type": "application/json",
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": ANTHROPIC_VERSION,
+            },
+            timeout=timeout_seconds or CLAUDE_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover - network-specific
+        logger.error("Failed to contact Claude at %s: %s", url, exc)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to contact Claude at {url}: {exc}",
+        ) from exc
+
+    if resp.status_code != 200:
+        logger.error("Claude returned status %s: %s", resp.status_code, resp.text)
+        detail = f"Claude returned status {resp.status_code} for model {selected_model}"
+        if resp.text:
+            detail = f"{detail}: {resp.text[:500]}"
+        raise HTTPException(status_code=502, detail=detail)
+
+    data = resp.json()
+    try:
+        content = data["content"]
+        text_parts = [
+            str(block.get("text", ""))
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+        ]
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.error("Unexpected Claude response payload: %s", data)
+        raise HTTPException(
+            status_code=502,
+            detail="Unexpected response format from Claude",
+        ) from exc
+
+    message = "".join(text_parts).strip()
+    if not message:
+        raise HTTPException(status_code=502, detail="Claude returned an empty response.")
+    return message
+
+
 def call_llm_provider(
     prompt: str,
     *,
@@ -916,6 +1024,14 @@ def call_llm_provider(
         return call_openrouter(
             prompt,
             model=OPENROUTER_MODEL,
+            timeout_seconds=timeout_seconds,
+            json_mode=json_mode,
+            options=options,
+        )
+    if LLM_PROVIDER in {"claude", "anthropic"}:
+        return call_claude(
+            prompt,
+            model=CLAUDE_MODEL,
             timeout_seconds=timeout_seconds,
             json_mode=json_mode,
             options=options,
@@ -951,6 +1067,11 @@ def _answer_generation_options() -> dict:
         return {
             "temperature": 0.1,
             "max_tokens": OLLAMA_NUM_PREDICT,
+        }
+    if LLM_PROVIDER in {"claude", "anthropic"}:
+        return {
+            "temperature": 0.1,
+            "max_tokens": CLAUDE_MAX_OUTPUT_TOKENS,
         }
     return {}
 
@@ -1063,6 +1184,14 @@ def call_ingestion_model(prompt: str) -> str:
             json_mode=True,
             options={"temperature": 0, "max_tokens": 256},
         )
+    if LLM_PROVIDER in {"claude", "anthropic"}:
+        return call_claude(
+            prompt,
+            model=CLAUDE_INGESTION_MODEL,
+            timeout_seconds=CLAUDE_INGESTION_TIMEOUT_SECONDS,
+            json_mode=True,
+            options={"temperature": 0, "max_tokens": 256},
+        )
     return call_ollama(
         prompt,
         model=OLLAMA_INGESTION_MODEL,
@@ -1150,7 +1279,7 @@ app = FastAPI(
     title="Legal Auditor LLM Service",
     version="0.1.0",
     description=(
-        "LLM backend that wraps a local Ollama model and enforces a "
+        "LLM backend that wraps the configured model provider and enforces a "
         "prompt template for ontology-grounded legal answers."
     ),
 )
@@ -1164,6 +1293,8 @@ def health() -> dict:
         provider_model, base_url = GEMINI_MODEL, GEMINI_BASE_URL
     elif LLM_PROVIDER == "openrouter":
         provider_model, base_url = OPENROUTER_MODEL, OPENROUTER_BASE_URL
+    elif LLM_PROVIDER in {"claude", "anthropic"}:
+        provider_model, base_url = CLAUDE_MODEL, ANTHROPIC_BASE_URL
     else:
         provider_model, base_url = OLLAMA_MODEL, OLLAMA_BASE_URL
     return {
@@ -1180,7 +1311,7 @@ def generate(request: LLMRequest) -> LLMResponse:
     Generate a legal answer using the configured LLM.
 
     - Applies the canonical prompt template.
-    - Calls Ollama synchronously.
+    - Calls the configured LLM provider synchronously.
     - Injects citations derived from the context.
     """
 
@@ -1208,12 +1339,19 @@ def generate(request: LLMRequest) -> LLMResponse:
             "model": (
                 GEMINI_MODEL if LLM_PROVIDER == "gemini"
                 else OPENROUTER_MODEL if LLM_PROVIDER == "openrouter"
+                else CLAUDE_MODEL if LLM_PROVIDER in {"claude", "anthropic"}
                 else OLLAMA_MODEL
             ),
             "num_predict": OLLAMA_NUM_PREDICT if LLM_PROVIDER == "ollama" else None,
             "num_ctx": OLLAMA_NUM_CTX if LLM_PROVIDER == "ollama" else None,
             "max_output_tokens": GEMINI_MAX_OUTPUT_TOKENS if LLM_PROVIDER == "gemini" else None,
+            "claude_max_output_tokens": (
+                CLAUDE_MAX_OUTPUT_TOKENS if LLM_PROVIDER in {"claude", "anthropic"} else None
+            ),
             "thinking_budget": GEMINI_THINKING_BUDGET if LLM_PROVIDER == "gemini" else None,
+            "openrouter_reasoning_enabled": (
+                OPENROUTER_REASONING_ENABLED if LLM_PROVIDER == "openrouter" else None
+            ),
             "fallback": "extractive_context" if fallback_used else None,
         },
     )

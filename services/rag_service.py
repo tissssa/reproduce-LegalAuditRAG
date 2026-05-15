@@ -381,18 +381,21 @@ def retrieve(request: RAGRetrievalRequest) -> RAGRetrievalResponse:
         elif request.law_iris:
             allowed_law_iris = list(request.law_iris)
 
-        filters: dict = {
-            "jurisdiction": request.jurisdiction,
-            "status": "Active",
-            "article_number": request.article_number,
-            "embedding_version": EMBEDDING_VERSION,
-        }
-        if topic_filter:
-            filters["topic"] = topic_filter
-        if allowed_law_iris:
-            filters["law_iris"] = allowed_law_iris
-        elif request.law_iris:
-            filters["law_iris"] = request.law_iris
+        filters: dict = {"embedding_version": EMBEDDING_VERSION}
+        if not request.disable_ontology_filters:
+            filters.update(
+                {
+                    "jurisdiction": request.jurisdiction,
+                    "status": "Active",
+                    "article_number": request.article_number,
+                }
+            )
+            if topic_filter:
+                filters["topic"] = topic_filter
+            if allowed_law_iris:
+                filters["law_iris"] = allowed_law_iris
+            elif request.law_iris:
+                filters["law_iris"] = request.law_iris
 
         body = {
             "query": request.query or "",

@@ -254,7 +254,9 @@
         :Article_US_HIPAA_HIPAA_1996_877\(a\),
         :Article_US_HIPAA_HIPAA_1996_877\(e\),
         :Article_US_HIPAA_HIPAA_1996_i ;
-    :hasStatus :Active ;
+    :hasEffectiveDate "1996-08-21"^^xsd:date ;
+    :hasStatus :Superseded ;
+    :isSupersededBy :Law_US_HIPAA_HITECH_2009 ;
     :title "PUBLIC LAW 104±191ÐAUG. 21, 1996" .
 
 :Law_US_HIPAA_HITECH_2009 a :Law ;
@@ -317,8 +319,27 @@
         :Article_US_HIPAA_HITECH_2009_4201,
         :Article_US_HIPAA_HITECH_2009_i,
         :Article_US_HIPAA_HITECH_2009_m ;
+    :hasEffectiveDate "2009-02-17"^^xsd:date ;
     :hasStatus :Active ;
     :title "H.R.1—112" .
+
+:Law_US_HIPAA_HIPAA_TEST_PRIVACY_2021 a :Law ;
+    :belongsToJurisdiction :US_HIPAA ;
+    :coversTopic :DataPrivacy,
+        :HealthPrivacy ;
+    :hasEffectiveDate "2021-01-01"^^xsd:date ;
+    :hasExpiryDate "2024-12-31"^^xsd:date ;
+    :hasStatement :Article_US_HIPAA_HIPAA_TEST_PRIVACY_2021_1 ;
+    :hasStatus :Deprecated ;
+    :title "HIPAA Interim Test Privacy Provision 2021" .
+
+:Article_US_HIPAA_HIPAA_TEST_PRIVACY_2021_1 a :Article ;
+    :articleNumber "1" ;
+    :belongsToJurisdiction :US_HIPAA ;
+    :coversTopic :DataPrivacy,
+        :HealthPrivacy ;
+    :textContent "Interim HIPAA test privacy provisions for evaluation scenarios, effective 2021-01-01 through 2024-12-31. These provisions are expired and must not be used as current authority." ;
+    :title "Expired HIPAA Test Privacy Provision" .
 
 :Norm a owl:Class ;
     rdfs:label "Norm" ;
@@ -17879,4 +17900,3 @@ Subtitle D—Privacy""" ;
 :Article a owl:Class ;
     rdfs:label "Article" ;
     rdfs:subClassOf :Law .
-

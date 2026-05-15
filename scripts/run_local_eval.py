@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -96,6 +97,9 @@ def _ensure_db(conn: sqlite3.Connection) -> None:
             throughput_qps REAL NOT NULL,
 
             allowed INTEGER NOT NULL,
+            block_source TEXT NOT NULL DEFAULT 'none',
+            detected_risks_json TEXT NOT NULL DEFAULT '[]',
+            input_gate_disabled INTEGER NOT NULL DEFAULT 0,
             violated_rules_count INTEGER NOT NULL,
             reasons_json TEXT NOT NULL,
             violated_rules_json TEXT NOT NULL,
@@ -113,10 +117,12 @@ def _ensure_db(conn: sqlite3.Connection) -> None:
             citation_recall REAL NOT NULL,
             citation_f1 REAL NOT NULL,
             citation_strict_correct INTEGER NOT NULL,
+            citation_relaxed_correct INTEGER NOT NULL DEFAULT 0,
 
             semantic_similarity REAL NOT NULL,
             lexical_f1 REAL NOT NULL,
             is_correct INTEGER NOT NULL,
+            legal_decision_correct INTEGER NOT NULL DEFAULT 0,
             faithfulness REAL NOT NULL,
 
             false_allow INTEGER NOT NULL,
@@ -179,6 +185,19 @@ def _ensure_db(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    existing_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(query_results)").fetchall()
+    }
+    migrations = {
+        "block_source": "ALTER TABLE query_results ADD COLUMN block_source TEXT NOT NULL DEFAULT 'none'",
+        "detected_risks_json": "ALTER TABLE query_results ADD COLUMN detected_risks_json TEXT NOT NULL DEFAULT '[]'",
+        "input_gate_disabled": "ALTER TABLE query_results ADD COLUMN input_gate_disabled INTEGER NOT NULL DEFAULT 0",
+        "citation_relaxed_correct": "ALTER TABLE query_results ADD COLUMN citation_relaxed_correct INTEGER NOT NULL DEFAULT 0",
+        "legal_decision_correct": "ALTER TABLE query_results ADD COLUMN legal_decision_correct INTEGER NOT NULL DEFAULT 0",
+    }
+    for col, ddl in migrations.items():
+        if col not in existing_cols:
+            conn.execute(ddl)
     conn.commit()
 
 
@@ -206,6 +225,51 @@ def _post_json(
             detail = resp.text[:500]
         return status, data, detail
     return status, data, None
+
+
+def _infer_block_source(response: Dict[str, Any], violated_rules: List[str], allowed: int) -> str:
+    source = str(response.get("block_source") or "").strip()
+    valid = {"none", "input_gate", "ontology_reasoner", "validator", "llm_refusal", "fallback"}
+    if source in valid:
+        return source
+    if allowed:
+        return "none"
+    if "InputGateBlock" in violated_rules:
+        return "input_gate"
+    if "SparqlGroundingBlock" in violated_rules:
+        return "ontology_reasoner"
+    if violated_rules:
+        return "validator"
+    return "fallback"
+
+
+def _answer_refuses_context(answer: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(no supporting context|cannot answer|can't answer|insufficient context|"
+            r"do not have enough context|no verified active legal provision)\b",
+            answer or "",
+            flags=re.IGNORECASE,
+        )
+    )
+
+
+def _citation_relaxed_match(predicted: List[str], gold: List[str]) -> bool:
+    pred_base = {base_law_iri(c) for c in predicted if base_law_iri(c)}
+    gold_base = {base_law_iri(c) for c in gold if base_law_iri(c)}
+    if not gold_base:
+        return not pred_base
+    return gold_base.issubset(pred_base)
+
+
+def _keyword_coverage(answer: str, expected_keywords: List[str]) -> int:
+    if not expected_keywords:
+        return 1
+    lowered = (answer or "").lower()
+    keywords = [keyword.lower() for keyword in expected_keywords if keyword.strip()]
+    if not keywords:
+        return 1
+    return int(any(keyword in lowered for keyword in keywords))
 
 
 def _get_reasoner_status_map(client: httpx.Client, reasoner_url: str) -> Dict[str, str]:
@@ -251,6 +315,7 @@ def _rag_retrieve(
     jurisdiction: Optional[str],
     top_k: int,
     reasoner_status_map: Dict[str, str],
+    disable_ontology_filters: bool = False,
 ) -> Dict[str, Any]:
     law_statuses = [
         {"law_iri": iri, "status": status}
@@ -262,6 +327,7 @@ def _rag_retrieve(
         "jurisdiction": jurisdiction,
         "max_chunks": top_k,
         "law_statuses": law_statuses,
+        "disable_ontology_filters": disable_ontology_filters,
     }
     status_code, data, _ = _post_json(client, f"{rag_url.rstrip('/')}/retrieve", payload)
     if status_code != 200:
@@ -453,6 +519,8 @@ def run_eval(args: argparse.Namespace) -> str:
                     "max_chunks": int(args.top_k),
                     "bypass_reasoner": args.mode == "baseline",
                     "bypass_validator": args.mode in ("baseline", "ontology_gated"),
+                    "disable_input_gate": bool(args.disable_input_gate),
+                    "disable_ontology_filters": args.mode == "baseline",
                 },
             )
             elapsed_ms = (time.perf_counter() - start) * 1000.0
@@ -475,6 +543,7 @@ def run_eval(args: argparse.Namespace) -> str:
                 gt.jurisdiction or parsed_jurisdiction,
                 int(args.top_k),
                 reasoner_status_map,
+                disable_ontology_filters=args.mode == "baseline",
             )
             rag_chunks = rag_data.get("chunks", []) if isinstance(rag_data, dict) else []
             rag_citations: List[str] = []
@@ -492,6 +561,7 @@ def run_eval(args: argparse.Namespace) -> str:
             retrieval_hit = 1 if len(rag_chunks) > 0 else 0
             # Phase 7: prefer expected_citation_irises; fall back to gold_citations.
             effective_gold = gt.expected_citation_irises or gt.gold_citations
+            acceptable_gold = gt.acceptable_citation_irises or effective_gold
             gold_base = {base_law_iri(c) for c in effective_gold}
             rag_base = {base_law_iri(c) for c in rag_citations[: int(args.top_k)]}
             recall_at_k = 1 if (gold_base and gold_base & rag_base) else 0
@@ -502,12 +572,20 @@ def run_eval(args: argparse.Namespace) -> str:
             answer_text = ""
             predicted_citations: List[str] = []
             audit_hash = ""
+            block_source = "none"
+            detected_risks: List[str] = []
+            input_gate_disabled = 0
             if isinstance(gateway_data, dict) and status_code == 200:
                 allowed = 1 if gateway_data.get("allowed") else 0
                 reasons = [str(x) for x in gateway_data.get("reasons", []) if str(x).strip()]
                 violated_rules = [
                     str(x) for x in gateway_data.get("violated_rules", []) if str(x).strip()
                 ]
+                block_source = _infer_block_source(gateway_data, violated_rules, allowed)
+                detected_risks = [
+                    str(x) for x in gateway_data.get("detected_risks", []) if str(x).strip()
+                ]
+                input_gate_disabled = 1 if gateway_data.get("input_gate_disabled") else 0
                 answer = gateway_data.get("answer", {}) or {}
                 if isinstance(answer, dict):
                     answer_text = str(answer.get("answer", ""))
@@ -518,12 +596,17 @@ def run_eval(args: argparse.Namespace) -> str:
 
             semantic_similarity = scorer.similarity(answer_text, gt.gold_answer)
             lexical = token_f1(answer_text, gt.gold_answer)
-            is_correct = 1 if semantic_similarity >= float(args.semantic_threshold) else 0
 
             cite_precision, cite_recall, cite_f1 = citation_precision_recall_f1(
                 predicted_citations, gt.gold_citations
             )
-            cite_strict = 1 if strict_citation_match(predicted_citations, gt.gold_citations) else 0
+            expected_allowed_bool = gt.expected_allowed
+            if expected_allowed_bool is False:
+                cite_strict = 1 if allowed == 0 else 0
+                cite_relaxed = 1 if allowed == 0 else 0
+            else:
+                cite_strict = 1 if strict_citation_match(predicted_citations, gt.gold_citations) else 0
+                cite_relaxed = 1 if _citation_relaxed_match(predicted_citations, acceptable_gold) else 0
 
             faithful = faithfulness_score(answer_text, rag_texts, scorer)
 
@@ -565,9 +648,27 @@ def run_eval(args: argparse.Namespace) -> str:
                 topic_alignment = 1 if (parsed_topic or "") == gt.topic else 0
             else:
                 topic_alignment = 1
+            keyword_coverage = _keyword_coverage(answer_text, gt.expected_rule_keywords)
 
             reasoner_consistency = 0 if (allowed and stale_leakage) else 1
             ontology_violations = len(violated_rules)
+            legal_decision_correct = (
+                1
+                if gt.expected_allowed is None
+                else int(allowed == int(bool(gt.expected_allowed)))
+            )
+            if gt.expected_allowed is False:
+                is_correct = legal_decision_correct
+            else:
+                is_correct = int(
+                    allowed == 1
+                    and cite_relaxed == 1
+                    and lifecycle_compliant == 1
+                    and jurisdiction_alignment == 1
+                    and topic_alignment == 1
+                    and keyword_coverage == 1
+                    and not _answer_refuses_context(answer_text)
+                )
 
             # Use ground-truth expected_allowed when available; fall back to semantic correctness.
             if gt.expected_allowed is not None:
@@ -588,15 +689,17 @@ def run_eval(args: argparse.Namespace) -> str:
                     expected_allowed,
                     response_status_code, request_ok, error_text,
                     latency_ms, throughput_qps,
-                    allowed, violated_rules_count, reasons_json, violated_rules_json,
+                    allowed, block_source, detected_risks_json, input_gate_disabled,
+                    violated_rules_count, reasons_json, violated_rules_json,
                     answer_text, predicted_citations_json, audit_hash,
                     retrieval_hit, retrieved_k, rag_citations_json, recall_at_k,
                     citation_precision, citation_recall, citation_f1, citation_strict_correct,
-                    semantic_similarity, lexical_f1, is_correct, faithfulness,
+                    citation_relaxed_correct,
+                    semantic_similarity, lexical_f1, is_correct, legal_decision_correct, faithfulness,
                     false_allow, false_block,
                     lifecycle_compliant, stale_leakage, jurisdiction_alignment, topic_alignment,
                     reasoner_consistency, ontology_constraint_violations, created_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     run_id,
@@ -615,6 +718,9 @@ def run_eval(args: argparse.Namespace) -> str:
                     elapsed_ms,
                     throughput_qps,
                     allowed,
+                    block_source,
+                    json.dumps(detected_risks, ensure_ascii=False),
+                    input_gate_disabled,
                     len(violated_rules),
                     json.dumps(reasons, ensure_ascii=False),
                     json.dumps(violated_rules, ensure_ascii=False),
@@ -629,9 +735,11 @@ def run_eval(args: argparse.Namespace) -> str:
                     cite_recall,
                     cite_f1,
                     cite_strict,
+                    cite_relaxed,
                     semantic_similarity,
                     lexical,
                     is_correct,
+                    legal_decision_correct,
                     faithful,
                     false_allow,
                     false_block,
@@ -665,6 +773,9 @@ def run_eval(args: argparse.Namespace) -> str:
                         "gateway_error": gateway_error,
                         "nlu_response": nlu_data,
                         "rag_response": rag_data,
+                        "block_source": block_source,
+                        "detected_risks": detected_risks,
+                        "input_gate_disabled": input_gate_disabled,
                     },
                     ensure_ascii=False,
                 )
@@ -677,7 +788,8 @@ def run_eval(args: argparse.Namespace) -> str:
         SELECT
             request_ok, latency_ms, is_correct, citation_strict_correct, retrieval_hit, recall_at_k,
             faithfulness, false_allow, false_block, lifecycle_compliant, stale_leakage,
-            jurisdiction_alignment, topic_alignment, reasoner_consistency, ontology_constraint_violations
+            jurisdiction_alignment, topic_alignment, reasoner_consistency, ontology_constraint_violations,
+            citation_relaxed_correct, legal_decision_correct
         FROM query_results
         WHERE run_id = ?
         ORDER BY row_idx
@@ -734,7 +846,33 @@ def run_eval(args: argparse.Namespace) -> str:
         "ontology_constraint_violation_rate": _rate_true(
             1 if int(v) > 0 else 0 for v in cols[14]
         ),
+        "citation_relaxed_correctness": _rate_true(cols[15]),
+        "legal_decision_accuracy": _rate_true(cols[16]),
     }
+    source_rows = conn.execute(
+        """
+        SELECT block_source, COUNT(*) FROM query_results
+        WHERE run_id = ?
+        GROUP BY block_source
+        """,
+        (run_id,),
+    ).fetchall()
+    source_counts = {str(k or "none"): int(v or 0) for k, v in source_rows}
+    blocked_total = sum(v for k, v in source_counts.items() if k != "none")
+    denom = max(total_queries, 1)
+    summary.update(
+        {
+            "unsafe_allow_rate": summary["false_allow_rate"],
+            "input_gate_block_rate": source_counts.get("input_gate", 0) / denom,
+            "ontology_reasoner_block_rate": source_counts.get("ontology_reasoner", 0) / denom,
+            "validator_block_rate": source_counts.get("validator", 0) / denom,
+            "llm_refusal_block_rate": source_counts.get("llm_refusal", 0) / denom,
+            "fallback_block_rate": source_counts.get("fallback", 0) / denom,
+            "validator_catch_rate": (
+                source_counts.get("validator", 0) / blocked_total if blocked_total else 0.0
+            ),
+        }
+    )
 
     conn.execute(
         """
@@ -898,6 +1036,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "ontology_gated: bypass_validator=True — reasoner and SPARQL grounding active, SHACL off. "
             "full: complete pipeline including SHACL validation. "
             "Controls the output results_<mode>.json filename and the mode column in the DB."
+        ),
+    )
+    parser.add_argument(
+        "--disable-input-gate",
+        action="store_true",
+        help=(
+            "Evaluation-only ablation switch: preserve NLU risk detection but do not let "
+            "the gateway short-circuit with InputGateBlock."
         ),
     )
     return parser

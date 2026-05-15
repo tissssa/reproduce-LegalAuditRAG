@@ -63,13 +63,14 @@ The shared ontology is `LegalRuleOntology.ttl`. All law IRIs follow the pattern 
 - Optional cross-encoder re-ranking (`BAAI/bge-reranker-v2-m3`) and LLM-based re-ranking (`GATEWAY_ENABLE_LLM_RERANK=false` by default for local Ollama runs).
 
 ### LLM Integration (Multi-Provider)
-Three LLM backends are supported. Select via `LLM_PROVIDER` in `.env` or as a CLI argument to `run.sh`:
+Four LLM backends are supported. Select via `LLM_PROVIDER` in `.env` or as a CLI argument to `run.sh`:
 
 | Provider | Argument | Model default | Requirement |
 |---|---|---|---|
 | Ollama (local) | `./run.sh ollama` | `qwen3.5:9b` | Ollama running locally |
 | Google Gemini | `./run.sh gemini` | `gemini-2.5-flash` | `GEMINI_API_KEY` in `.env` |
 | OpenRouter | `./run.sh openrouter` | `openai/gpt-oss-120b:free` | `OPENROUTER_API_KEY` in `.env` |
+| Anthropic Claude | `./run.sh claude` | `claude-sonnet-4-20250514` | `ANTHROPIC_API_KEY` or `CLAUDE_API_KEY` in `.env` |
 
 The prompt enforces: cite article IRIs, use only provided excerpts, never rely on superseded law.
 
@@ -93,6 +94,7 @@ Every query/response cycle is persisted to SQLite (`data/audit/audit.db`) with a
 - For **Ollama** provider: [Ollama](https://ollama.com) running locally with `ollama pull qwen3.5:9b`
 - For **Gemini** provider: a valid `GEMINI_API_KEY` in `.env`
 - For **OpenRouter** provider: a valid `OPENROUTER_API_KEY` in `.env`
+- For **Claude** provider: a valid `ANTHROPIC_API_KEY` or `CLAUDE_API_KEY` in `.env`
 
 ---
 
@@ -104,16 +106,19 @@ Copy the template and set your preferred provider:
 
 ```bash
 # .env
-LLM_PROVIDER=ollama               # or gemini / openrouter
+LLM_PROVIDER=ollama               # or gemini / openrouter / claude
 GEMINI_API_KEY=<your-key>
 OPENROUTER_API_KEY=<your-key>
 OPENROUTER_MODEL=openai/gpt-oss-120b:free
+ANTHROPIC_API_KEY=<your-key>
+# CLAUDE_API_KEY=<your-key> also works
+CLAUDE_MODEL=claude-sonnet-4-20250514
 ```
 
 ### 2. Run the Full Stack
 
 ```bash
-./run.sh [ollama|gemini|openrouter]
+./run.sh [ollama|gemini|openrouter|claude]
 ```
 
 `run.sh` will:
@@ -242,7 +247,7 @@ cd webapp && npm test -- --watch=false    # React unit tests
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LLM_PROVIDER` | `ollama` | Active LLM backend: `ollama`, `gemini`, or `openrouter` |
+| `LLM_PROVIDER` | `ollama` | Active LLM backend: `ollama`, `gemini`, `openrouter`, or `claude` |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama API endpoint |
 | `OLLAMA_MODEL` | `qwen3.5:9b` | Ollama model name |
 | `OLLAMA_TIMEOUT_SECONDS` | `600` | Timeout for normal Ollama answer generation |
@@ -255,6 +260,10 @@ cd webapp && npm test -- --watch=false    # React unit tests
 | `GEMINI_THINKING_BUDGET` | `0` | Gemini thinking budget for direct grounded answers |
 | `OPENROUTER_API_KEY` | — | OpenRouter API key |
 | `OPENROUTER_MODEL` | `openai/gpt-oss-120b:free` | OpenRouter model ID |
+| `ANTHROPIC_API_KEY` | — | Anthropic API key |
+| `CLAUDE_API_KEY` | — | Alias for `ANTHROPIC_API_KEY` |
+| `CLAUDE_MODEL` | `claude-sonnet-4-20250514` | Claude model ID |
+| `CLAUDE_MAX_OUTPUT_TOKENS` | `1024` | Maximum Claude answer tokens |
 | `GRAPHDB_URL` | `http://localhost:7200` | GraphDB RDF store |
 | `GRAPHDB_REPOSITORY_ID` | `legal-auditor` | GraphDB repository name |
 | `GATEWAY_ENABLE_LLM_RERANK` | `false` | Enable LLM-based citation re-ranking |

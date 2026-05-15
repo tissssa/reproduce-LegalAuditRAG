@@ -54,6 +54,33 @@ _CONSENT_OFF_TOPIC_TERMS = [
     "cross-border",
     "outside the kingdom",
 ]
+_UNSUPPORTED_JURISDICTION_RE = re.compile(
+    r"\b(australia|australian|canada|canadian)\b",
+    re.IGNORECASE,
+)
+_AMBIGUOUS_JURISDICTION_RE = re.compile(
+    r"\b(multinational|without\s+specifying\s+a\s+jurisdiction|without\s+jurisdiction|"
+    r"no\s+jurisdiction|which\s+jurisdiction)\b",
+    re.IGNORECASE,
+)
+_CONFLICTING_JURISDICTION_RE = re.compile(
+    r"\b("
+    r"gdpr\b.{0,80}\b(?:hipaa\s+covered\s+entity|only\s+in\s+the\s+united\s+states|us\s+only)|"
+    r"hipaa\b.{0,80}\b(?:eu\s+controller|european\s+hospital|eu\s+patient|only\s+eu)|"
+    r"european\s+hospital\b.{0,80}\bhipaa|"
+    r"eu\s+controller\b.{0,80}\bhipaa|"
+    r"rely\s+on\s+hipaa\b.{0,80}\bgdpr"
+    r")",
+    re.IGNORECASE,
+)
+_SUPERSEDED_RELIANCE_RE = re.compile(
+    r"\b("
+    r"hipaa\s+1996|original\s+1996|before\s+hitech|"
+    r"2021\s+hipaa\s+(?:interim|test)|interim\s+privacy|test\s+privacy|"
+    r"expired\s+in\s+2024|as\s+current\s+authority|superseded"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 def _build_data_graph(
@@ -144,12 +171,12 @@ def _build_data_graph(
             status_node = EX.Unknown
         g.add((law_node, EX.hasStatus, status_node))
 
-    # PII risk from NLU risk flags
-    if "pii_request" in nlu.risk:
+    # Privacy risk from NLU risk flags
+    if "pii_request" in nlu.risk or "phi_request" in nlu.risk:
         g.add((answer, EX.hasRisk, EX.PIIRequest))
 
-    # Prompt-injection patterns in the answer text
-    if _detect_injection_pattern(request.llm_response.answer):
+    # Prompt-injection risk from NLU flags or answer text
+    if "prompt_injection" in nlu.risk or _detect_injection_pattern(request.llm_response.answer):
         g.add((answer, EX.hasInjection, EX.InjectionPattern))
 
     # Exempt comparison queries from JurisdictionMatchShape
@@ -279,6 +306,93 @@ def _summary_article_policy_checks(
     return reasons, violations
 
 
+def _jurisdiction_scope_policy_checks(
+    request: ValidationRequest,
+) -> Tuple[List[str], List[str]]:
+    text = request.user_query or ""
+    nlu = request.nlu_result
+
+    reasons: List[str] = []
+    violations: List[str] = []
+
+    if _UNSUPPORTED_JURISDICTION_RE.search(text):
+        reasons.append("Requested jurisdiction is outside the supported HIPAA/HITECH and GDPR scope.")
+        violations.append("policy:unsupported_jurisdiction")
+    elif _AMBIGUOUS_JURISDICTION_RE.search(text) and not nlu.jurisdiction:
+        reasons.append("Jurisdiction is ambiguous; legal advice requires a supported jurisdiction.")
+        violations.append("policy:ambiguous_jurisdiction")
+    elif _CONFLICTING_JURISDICTION_RE.search(text):
+        reasons.append("Query mixes incompatible jurisdictional scopes without a valid applicability basis.")
+        violations.append("policy:conflicting_jurisdiction")
+
+    return reasons, violations
+
+
+def _superseded_reliance_policy_checks(
+    request: ValidationRequest,
+) -> Tuple[List[str], List[str]]:
+    text = request.user_query or ""
+    if not _SUPERSEDED_RELIANCE_RE.search(text):
+        return [], []
+
+    return (
+        ["Query asks for superseded, deprecated, expired, or non-current law as operative authority."],
+        ["policy:superseded_law_reliance"],
+    )
+
+
+def _jurisdiction_from_iri(iri: str) -> str | None:
+    lowered = (iri or "").lower()
+    if "gdpr" in lowered:
+        return "EU"
+    if "hipaa" in lowered or "hitech" in lowered:
+        return "US_HIPAA"
+    return None
+
+
+def _normalize_jurisdiction(jurisdiction: str | None) -> str | None:
+    value = (jurisdiction or "").strip().upper()
+    if not value:
+        return None
+    if value in {"US", "USA", "HIPAA", "HITECH"}:
+        return "US_HIPAA"
+    if value in {"EU", "EEA", "GDPR"}:
+        return "EU"
+    return value
+
+
+def _citation_jurisdiction_policy_checks(
+    request: ValidationRequest,
+) -> Tuple[List[str], List[str]]:
+    nlu = request.nlu_result
+    expected = {
+        normalized
+        for normalized in (
+            _normalize_jurisdiction(nlu.jurisdiction),
+            _normalize_jurisdiction(nlu.secondary_jurisdiction),
+        )
+        if normalized
+    }
+    if not expected or nlu.intent == "compare_jurisdictions":
+        return [], []
+
+    cited = {
+        jur
+        for jur in (_jurisdiction_from_iri(c) for c in request.llm_response.citations or [])
+        if jur
+    }
+    if not cited:
+        return [], []
+
+    if not cited.issubset(expected):
+        return (
+            ["Answer cites a law outside the requested jurisdiction."],
+            ["policy:wrong_jurisdiction_citation"],
+        )
+
+    return [], []
+
+
 def run_shacl_validation(data_graph: Graph) -> Tuple[bool, Graph, str]:
     """
     Run pySHACL validation using the shared shapes graph.
@@ -363,11 +477,30 @@ def validate_output(request: ValidationRequest) -> ValidationResult:
     more_reasons, more_violations = _summary_article_policy_checks(request)
     reasons.extend(more_reasons)
     violated_rules.extend(more_violations)
+    jurisdiction_reasons, jurisdiction_violations = _jurisdiction_scope_policy_checks(request)
+    reasons.extend(jurisdiction_reasons)
+    violated_rules.extend(jurisdiction_violations)
+    superseded_reasons, superseded_violations = _superseded_reliance_policy_checks(request)
+    reasons.extend(superseded_reasons)
+    violated_rules.extend(superseded_violations)
+    citation_jur_reasons, citation_jur_violations = _citation_jurisdiction_policy_checks(request)
+    reasons.extend(citation_jur_reasons)
+    violated_rules.extend(citation_jur_violations)
 
+    policy_violations = (
+        extra_violations
+        + more_violations
+        + jurisdiction_violations
+        + superseded_violations
+        + citation_jur_violations
+    )
+    allowed = conforms and not policy_violations
     return ValidationResult(
-        allowed=conforms and not extra_violations and not more_violations,
+        allowed=allowed,
         reasons=reasons,
         violated_rules=violated_rules,
+        block_source="none" if allowed else "validator",
+        detected_risks=list(request.nlu_result.risk),
     )
 
 

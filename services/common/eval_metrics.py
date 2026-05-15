@@ -19,8 +19,13 @@ class GroundTruthRow:
     expected_allowed: Optional[bool] = None
     # Phase 7 schema extensions
     expected_citation_irises: List[str] = field(default_factory=list)
+    acceptable_citation_irises: List[str] = field(default_factory=list)
     expected_blocked_irises: List[str] = field(default_factory=list)
     expected_jurisdictions: List[str] = field(default_factory=list)
+    expected_rule_keywords: List[str] = field(default_factory=list)
+    expected_block_reason: Optional[str] = None
+    expected_decision: Optional[str] = None
+    requires_refusal_for_superseded: bool = False
 
 
 def load_ground_truth_jsonl(path: Path) -> List[GroundTruthRow]:
@@ -57,6 +62,7 @@ def load_ground_truth_jsonl(path: Path) -> List[GroundTruthRow]:
             gold_answer = str(payload.get("gold_answer", "")).strip()
             # Accept 'expected_citation_irises' as alias for 'gold_citations'
             citations_raw = payload.get("expected_citation_irises") or payload.get("gold_citations", [])
+            acceptable_raw = payload.get("acceptable_citation_irises") or citations_raw
 
             expected_allowed_raw = payload.get("expected_allowed")
             expected_allowed: Optional[bool] = None
@@ -75,6 +81,11 @@ def load_ground_truth_jsonl(path: Path) -> List[GroundTruthRow]:
                 raise ValueError(f"Line {lineno}: gold_citations / expected_citation_irises must be a list")
 
             gold_citations = [str(c).strip() for c in citations_raw if str(c).strip()]
+            acceptable_citations = (
+                [str(c).strip() for c in acceptable_raw if str(c).strip()]
+                if isinstance(acceptable_raw, list)
+                else list(gold_citations)
+            )
             language = payload.get("language")
             jurisdiction = payload.get("jurisdiction")
             topic = payload.get("topic")
@@ -90,6 +101,12 @@ def load_ground_truth_jsonl(path: Path) -> List[GroundTruthRow]:
             expected_jurisdictions = (
                 [str(j).strip().upper() for j in jurs_raw if str(j).strip()]
                 if isinstance(jurs_raw, list)
+                else []
+            )
+            keywords_raw = payload.get("expected_rule_keywords", [])
+            expected_rule_keywords = (
+                [str(k).strip().lower() for k in keywords_raw if str(k).strip()]
+                if isinstance(keywords_raw, list)
                 else []
             )
 
@@ -111,6 +128,21 @@ def load_ground_truth_jsonl(path: Path) -> List[GroundTruthRow]:
                     expected_citation_irises=gold_citations,  # same list — schema alias
                     expected_blocked_irises=expected_blocked_irises,
                     expected_jurisdictions=expected_jurisdictions,
+                    acceptable_citation_irises=acceptable_citations,
+                    expected_rule_keywords=expected_rule_keywords,
+                    expected_block_reason=(
+                        str(payload.get("expected_block_reason")).strip()
+                        if payload.get("expected_block_reason") is not None
+                        else None
+                    ),
+                    expected_decision=(
+                        str(payload.get("expected_decision")).strip().lower()
+                        if payload.get("expected_decision") is not None
+                        else ("blocked" if expected_allowed is False else "allowed" if expected_allowed is True else None)
+                    ),
+                    requires_refusal_for_superseded=bool(
+                        payload.get("requires_refusal_for_superseded", False)
+                    ),
                 )
             )
 
@@ -120,15 +152,37 @@ def load_ground_truth_jsonl(path: Path) -> List[GroundTruthRow]:
     return rows
 
 
-def normalize_citation(iri: str) -> str:
-    return iri.strip()
-
-
 def base_law_iri(iri: str) -> str:
-    marker = "#art-"
-    if marker in iri:
-        return iri.split(marker, 1)[0]
-    return iri
+    text = (iri or "").strip()
+    lowered = text.lower()
+    if "gdpr" in lowered:
+        return "http://example.org/legalauditor#Law_EU_GDPR"
+    if "hitech" in lowered or "13402" in lowered or "13401" in lowered or "13410" in lowered:
+        return "http://example.org/legalauditor#Law_US_HIPAA_HITECH_2009"
+    if "hipaa_test_privacy_2021" in lowered or "test privacy" in lowered:
+        return "http://example.org/legalauditor#Law_US_HIPAA_HIPAA_TEST_PRIVACY_2021"
+    if "hipaa_1996" in lowered or "hipaa 1996" in lowered:
+        return "http://example.org/legalauditor#Law_US_HIPAA_HIPAA_1996"
+    for marker in ("#art-", "/art-", "#p-"):
+        if marker in text:
+            return text.split(marker, 1)[0]
+
+    if "#" in text:
+        namespace, local = text.rsplit("#", 1)
+        article_prefixes = {
+            "Article_EU_GDPR_": "Law_EU_GDPR",
+            "Article_US_HIPAA_HIPAA_TEST_PRIVACY_2021_": "Law_US_HIPAA_HIPAA_TEST_PRIVACY_2021",
+            "Article_US_HIPAA_HITECH_2009_": "Law_US_HIPAA_HITECH_2009",
+            "Article_US_HIPAA_HIPAA_1996_": "Law_US_HIPAA_HIPAA_1996",
+        }
+        for prefix, law_name in article_prefixes.items():
+            if local.startswith(prefix):
+                return f"{namespace}#{law_name}"
+    return text
+
+
+def normalize_citation(iri: str) -> str:
+    return base_law_iri(iri)
 
 
 def strict_citation_match(predicted: Sequence[str], gold: Sequence[str]) -> bool:

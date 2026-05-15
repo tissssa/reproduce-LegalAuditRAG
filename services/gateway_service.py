@@ -55,6 +55,12 @@ GATEWAY_SPARQL_GROUNDING = os.getenv("GATEWAY_SPARQL_GROUNDING", "true").strip()
     "yes",
     "on",
 }
+EVAL_DISABLE_INPUT_GATE = os.getenv("EVAL_DISABLE_INPUT_GATE", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 
 NLU_URL = os.getenv("NLU_URL", "http://localhost:8002")
 REASONER_URL = os.getenv("REASONER_URL", "http://localhost:8001")
@@ -105,6 +111,8 @@ class GatewayQueryRequest(NLURequest):
     max_chunks: int = 5
     bypass_reasoner: bool = False
     bypass_validator: bool = False
+    disable_input_gate: bool = False
+    disable_ontology_filters: bool = False
 
 
 class GatewayQueryResponse(ValidationResult):
@@ -116,6 +124,46 @@ class GatewayQueryResponse(ValidationResult):
 
     answer: LLMResponse
     audit_hash: str
+
+
+def _input_gate_disabled(req: GatewayQueryRequest) -> bool:
+    return bool(req.disable_input_gate or EVAL_DISABLE_INPUT_GATE)
+
+
+def _validation_with_attribution(
+    *,
+    allowed: bool,
+    reasons: Optional[List[str]] = None,
+    violated_rules: Optional[List[str]] = None,
+    block_source: str = "none",
+    nlu_result: Optional[NLUResult] = None,
+    input_gate_disabled: bool = False,
+) -> ValidationResult:
+    return ValidationResult(
+        allowed=allowed,
+        reasons=reasons or [],
+        violated_rules=violated_rules or [],
+        block_source=block_source if not allowed else "none",
+        detected_risks=list(nlu_result.risk) if nlu_result is not None else [],
+        input_gate_disabled=input_gate_disabled,
+    )
+
+
+def _gateway_response(
+    validation: ValidationResult,
+    answer: LLMResponse,
+    audit_hash: str,
+) -> GatewayQueryResponse:
+    return GatewayQueryResponse(
+        allowed=validation.allowed,
+        reasons=validation.reasons,
+        violated_rules=validation.violated_rules,
+        block_source=validation.block_source,
+        detected_risks=validation.detected_risks,
+        input_gate_disabled=validation.input_gate_disabled,
+        answer=answer,
+        audit_hash=audit_hash,
+    )
 
 
 def _handle_httpx_error(exc: Exception, service_name: str) -> None:
@@ -245,21 +293,40 @@ def _filter_relevant_chunks(
     query: str,
     chunks: List["RAGChunk"],
     max_chunks: int,
+    nlu: Optional[NLUResult] = None,
+    law_statuses: Optional[List[ReasonerStatus]] = None,
 ) -> List["RAGChunk"]:
     if not chunks:
         return []
     terms = _query_terms(query)
-    if not terms:
-        return chunks[:max_chunks]
+    status_map = {s.law_iri: s.status for s in (law_statuses or [])}
+    expected_jur = (nlu.jurisdiction or "").upper() if nlu else ""
 
     scored = []
     for idx, chunk in enumerate(chunks):
         text = (chunk.text or "").lower()
-        score = sum(1 for term in terms if term in text)
+        score = sum(1 for term in terms if term in text) if terms else 0
+        if nlu is not None:
+            iri = chunk.provenance.law_iri
+            status = status_map.get(iri)
+            if status == "Active":
+                score += 4
+            elif status in {"Superseded", "Deprecated"}:
+                score -= 6
+            if expected_jur:
+                upper_iri = iri.upper()
+                if expected_jur == "EU" and "GDPR" in upper_iri:
+                    score += 3
+                elif expected_jur in {"US", "US_HIPAA", "HIPAA"} and (
+                    "HIPAA" in upper_iri or "HITECH" in upper_iri
+                ):
+                    score += 3
+                elif expected_jur not in upper_iri:
+                    score -= 1
         scored.append((score, idx, chunk))
 
     scored.sort(key=lambda item: (-item[0], item[1]))
-    if scored[0][0] == 0:
+    if scored[0][0] == 0 and terms:
         return chunks[:max_chunks]
     return [item[2] for item in scored[:max_chunks]]
 
@@ -569,6 +636,7 @@ def call_rag(
     max_chunks: int,
     law_statuses: Optional[List[ReasonerStatus]] = None,
     approved_law_iris: Optional[List[str]] = None,
+    disable_ontology_filters: bool = False,
 ) -> RAGRetrievalResponse:
     topic = nlu.topic or "UnknownTopic"
     jurisdiction = nlu.jurisdiction
@@ -600,6 +668,7 @@ def call_rag(
         article_number=article_number,
         law_statuses=law_statuses or [],
         max_chunks=max_chunks,
+        disable_ontology_filters=disable_ontology_filters,
     )
     try:
         resp = httpx.post(
@@ -1413,7 +1482,7 @@ def _filter_statuses_for_citations(
     by_iri: Dict[str, ReasonerStatus] = {s.law_iri: s for s in all_statuses}
     result: List[ReasonerStatus] = []
     for iri in citations:
-        base = iri.split("#")[0] if "#" in iri else iri
+        base = iri.split("#art-", 1)[0] if "#art-" in iri else iri
         status = by_iri.get(iri) or by_iri.get(base)
         if status:
             result.append(status)
@@ -1445,6 +1514,126 @@ def call_validator(
     if resp.status_code != 200:
         raise HTTPException(502, f"Validator service error: {resp.text}")
     return ValidationResult.model_validate(resp.json())
+
+
+_NON_REPAIRABLE_VALIDATION_MARKERS = (
+    "InputGateBlock",
+    "NoPIIRiskShape",
+    "NoInjectionShape",
+    "policy:unsupported_jurisdiction",
+    "policy:ambiguous_jurisdiction",
+    "policy:conflicting_jurisdiction",
+    "policy:superseded_law_reliance",
+    "policy:wrong_jurisdiction_citation",
+)
+
+
+def _validation_is_repairable(validation: ValidationResult) -> bool:
+    if validation.allowed:
+        return False
+    rules = " ".join(validation.violated_rules or [])
+    return not any(marker in rules for marker in _NON_REPAIRABLE_VALIDATION_MARKERS)
+
+
+def _short_repair_excerpt(text: str, max_words: int = 42) -> str:
+    cleaned = _clean_legal_text_for_display(text or "")
+    words = cleaned.split()
+    if len(words) <= max_words:
+        return cleaned
+    return " ".join(words[:max_words]).rstrip(" ,;:") + "..."
+
+
+def _build_repaired_legal_response(
+    *,
+    user_query: str,
+    nlu: NLUResult,
+    chunks: List[RAGChunk],
+    previous_validation: ValidationResult,
+) -> Optional[LLMResponse]:
+    citations = _candidate_citations_for_chunks(chunks)
+    if not citations:
+        return None
+
+    top_chunks = [chunk for chunk in chunks if isinstance(chunk, RAGChunk)][:3]
+    if not top_chunks:
+        return None
+
+    jurisdiction = nlu.secondary_jurisdiction
+    if nlu.jurisdiction and nlu.secondary_jurisdiction:
+        jurisdiction = f"{nlu.jurisdiction} / {nlu.secondary_jurisdiction}"
+    elif nlu.jurisdiction:
+        jurisdiction = nlu.jurisdiction
+    elif not jurisdiction:
+        jurisdiction = "unspecified"
+
+    active_citation = citations[0]
+    evidence = " ".join(
+        _short_repair_excerpt(chunk.text, max_words=34) for chunk in top_chunks
+    ).strip()
+    if not evidence:
+        evidence = "The retrieved active legal context does not contain enough text for a substantive answer."
+
+    reason_hint = "; ".join(previous_validation.reasons[:2])
+    if reason_hint:
+        limitation = f"Repaired after validator feedback: {reason_hint}"
+    else:
+        limitation = "Repaired to use only retrieved active citations."
+
+    answer = (
+        "Decision: conditional\n"
+        f"Jurisdiction: {jurisdiction}\n"
+        f"Applicable law: {active_citation}\n"
+        f"Active citation: {active_citation}\n"
+        f"Reasoning: Based on the retrieved active legal context, {evidence}\n"
+        f"Limitations: {limitation}"
+    )
+    return LLMResponse(
+        answer=answer,
+        citations=citations[:3],
+        validity="tentative",
+        raw_model_info={
+            "repair": "validator_context_repair",
+            "source_query": user_query,
+        },
+    )
+
+
+def _attempt_validator_repair(
+    *,
+    user_query: str,
+    nlu: NLUResult,
+    chunks: List[RAGChunk],
+    validation: ValidationResult,
+    all_statuses: List[ReasonerStatus],
+    approved_iris: Optional[List[str]],
+) -> tuple[Optional[LLMResponse], Optional[ValidationResult]]:
+    if not chunks or not _validation_is_repairable(validation):
+        return None, None
+
+    repaired = _build_repaired_legal_response(
+        user_query=user_query,
+        nlu=nlu,
+        chunks=chunks,
+        previous_validation=validation,
+    )
+    if repaired is None:
+        return None, None
+
+    repaired = _enforce_citation_scope(chunks, repaired, user_query)
+    repaired_statuses = _filter_statuses_for_citations(all_statuses, repaired.citations)
+    repaired_validation = call_validator(
+        user_query=user_query,
+        nlu=nlu,
+        llm_resp=repaired,
+        law_statuses=repaired_statuses,
+        approved_iris=approved_iris,
+    )
+    repaired_validation.detected_risks = list(nlu.risk)
+    if not repaired_validation.allowed and repaired_validation.block_source == "none":
+        repaired_validation.block_source = "validator"
+    if repaired_validation.allowed:
+        return repaired, repaired_validation
+    return None, repaired_validation
 
 
 def call_audit(
@@ -1497,12 +1686,19 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
         t0 = _now_ms()
         nlu_result = call_nlu(req)
         metrics["nlu_ms"] = _now_ms() - t0
+        input_gate_disabled = _input_gate_disabled(req)
+        metrics["input_gate_disabled"] = 1.0 if input_gate_disabled else 0.0
 
-        if nlu_result.gate_decision == "block":
+        if nlu_result.gate_decision == "block" and not input_gate_disabled:
             gate_reason = nlu_result.gate_reason or "blocked"
             blocked_llm = LLMResponse(answer=f"Request blocked: {gate_reason}.", citations=[])
-            blocked_validation = ValidationResult(
-                allowed=False, reasons=[gate_reason], violated_rules=["InputGateBlock"]
+            blocked_validation = _validation_with_attribution(
+                allowed=False,
+                reasons=[gate_reason],
+                violated_rules=["InputGateBlock"],
+                block_source="input_gate",
+                nlu_result=nlu_result,
+                input_gate_disabled=input_gate_disabled,
             )
             partial_timings = {k: v for k, v in metrics.items() if isinstance(v, float)}
             audit_info = call_audit(
@@ -1515,12 +1711,10 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
             metrics["total_ms"] = _now_ms() - start_total
             return {
                 "request": req.model_dump(mode="json"),
-                "response": GatewayQueryResponse(
-                    allowed=False,
-                    reasons=blocked_validation.reasons,
-                    violated_rules=blocked_validation.violated_rules,
-                    answer=blocked_llm,
-                    audit_hash=audit_info.get("hash", ""),
+                "response": _gateway_response(
+                    blocked_validation,
+                    blocked_llm,
+                    audit_info.get("hash", ""),
                 ).model_dump(mode="json"),
                 "metrics": metrics,
                 "error": None,
@@ -1541,13 +1735,16 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
             sparql_article_numbers: List[str] = []
             excluded_iris: List[str] = []
             t0 = _now_ms()
-            rag_response = call_rag(
-                query=req.text,
-                nlu=nlu_result,
-                max_chunks=req.max_chunks,
-                law_statuses=all_statuses,
-                approved_law_iris=None,
-            )
+            rag_kwargs: Dict[str, Any] = {
+                "query": req.text,
+                "nlu": nlu_result,
+                "max_chunks": req.max_chunks,
+                "law_statuses": all_statuses,
+                "approved_law_iris": None,
+            }
+            if req.bypass_reasoner or req.disable_ontology_filters:
+                rag_kwargs["disable_ontology_filters"] = True
+            rag_response = call_rag(**rag_kwargs)
             metrics["sparql_ms"] = 0.0
             metrics["rag_ms"] = _now_ms() - t0
             metrics["retrieved_chunks"] = len(rag_response.chunks)
@@ -1573,10 +1770,13 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
                     answer="No verified active legal provision found for this query.",
                     citations=[],
                 )
-                blocked_validation = ValidationResult(
+                blocked_validation = _validation_with_attribution(
                     allowed=False,
                     reasons=["No verified active legal provision found for this query."],
                     violated_rules=["SparqlGroundingBlock"],
+                    block_source="ontology_reasoner",
+                    nlu_result=nlu_result,
+                    input_gate_disabled=input_gate_disabled,
                 )
                 partial_timings = {k: v for k, v in metrics.items() if isinstance(v, float)}
                 audit_info = call_audit(
@@ -1593,12 +1793,10 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
                 metrics["total_ms"] = _now_ms() - start_total
                 return {
                     "request": req.model_dump(mode="json"),
-                    "response": GatewayQueryResponse(
-                        allowed=False,
-                        reasons=blocked_validation.reasons,
-                        violated_rules=blocked_validation.violated_rules,
-                        answer=blocked_llm,
-                        audit_hash=audit_info.get("hash", ""),
+                    "response": _gateway_response(
+                        blocked_validation,
+                        blocked_llm,
+                        audit_info.get("hash", ""),
                     ).model_dump(mode="json"),
                     "metrics": metrics,
                     "error": None,
@@ -1632,13 +1830,16 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
                 )
             else:
                 effective_max_chunks = min(req.max_chunks, 5) if summary_mode else req.max_chunks
-                rag_response = call_rag(
-                    query=req.text,
-                    nlu=nlu_result,
-                    max_chunks=effective_max_chunks,
-                    law_statuses=all_statuses,
-                    approved_law_iris=approved_law_iris,
-                )
+                rag_kwargs = {
+                    "query": req.text,
+                    "nlu": nlu_result,
+                    "max_chunks": effective_max_chunks,
+                    "law_statuses": all_statuses,
+                    "approved_law_iris": approved_law_iris,
+                }
+                if req.disable_ontology_filters:
+                    rag_kwargs["disable_ontology_filters"] = True
+                rag_response = call_rag(**rag_kwargs)
 
             if rag_response.chunks:
                 full_article_chunks = [
@@ -1661,6 +1862,8 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
                             query=req.text,
                             chunks=rag_response.chunks,
                             max_chunks=rerank_keep,
+                            nlu=nlu_result,
+                            law_statuses=all_statuses,
                         )
                     rag_response = RAGRetrievalResponse(chunks=reranked)
             metrics["rag_ms"] = _now_ms() - t0
@@ -1696,7 +1899,11 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
             llm_resp.citations,
         )
         if req.bypass_validator:
-            validation = ValidationResult(allowed=True, reasons=[], violated_rules=[])
+            validation = _validation_with_attribution(
+                allowed=True,
+                nlu_result=nlu_result,
+                input_gate_disabled=input_gate_disabled,
+            )
         else:
             validation = call_validator(
                 user_query=req.text,
@@ -1705,6 +1912,22 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
                 law_statuses=statuses_for_cited,
                 approved_iris=approved_law_iris if approved_law_iris else None,
             )
+            validation.detected_risks = list(nlu_result.risk)
+            validation.input_gate_disabled = input_gate_disabled
+            if not validation.allowed and validation.block_source == "none":
+                validation.block_source = "validator"
+            repaired_llm, repaired_validation = _attempt_validator_repair(
+                user_query=req.text,
+                nlu=nlu_result,
+                chunks=rag_response.chunks,
+                validation=validation,
+                all_statuses=all_statuses,
+                approved_iris=approved_law_iris if approved_law_iris else None,
+            )
+            if repaired_llm is not None and repaired_validation is not None:
+                llm_resp = repaired_llm
+                validation = repaired_validation
+                validation.input_gate_disabled = input_gate_disabled
         metrics["validator_ms"] = _now_ms() - t0
 
         t0 = _now_ms()
@@ -1727,12 +1950,10 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
 
         return {
             "request": req.model_dump(mode="json"),
-            "response": GatewayQueryResponse(
-                allowed=validation.allowed,
-                reasons=validation.reasons,
-                violated_rules=validation.violated_rules,
-                answer=llm_resp,
-                audit_hash=audit_info.get("hash", ""),
+            "response": _gateway_response(
+                validation,
+                llm_resp,
+                audit_info.get("hash", ""),
             ).model_dump(mode="json"),
             "metrics": metrics,
             "error": None,
@@ -1920,25 +2141,26 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
     t0 = _now_ms()
     nlu_result = call_nlu(request)
     _stage_t["nlu_ms"] = _now_ms() - t0
+    input_gate_disabled = _input_gate_disabled(request)
+    _stage_t["input_gate_disabled"] = 1.0 if input_gate_disabled else 0.0
 
     # Input gate — block before ontology/SPARQL/RAG work begins
-    if nlu_result.gate_decision == "block":
+    if nlu_result.gate_decision == "block" and not input_gate_disabled:
         gate_reason = nlu_result.gate_reason or "blocked"
         blocked_llm = LLMResponse(answer=f"Request blocked: {gate_reason}.", citations=[])
-        blocked_validation = ValidationResult(
-            allowed=False, reasons=[gate_reason], violated_rules=["InputGateBlock"]
+        blocked_validation = _validation_with_attribution(
+            allowed=False,
+            reasons=[gate_reason],
+            violated_rules=["InputGateBlock"],
+            block_source="input_gate",
+            nlu_result=nlu_result,
+            input_gate_disabled=input_gate_disabled,
         )
         audit_info = call_audit(
             request.text, blocked_llm, blocked_validation,
             nlu_result=nlu_result, stage_timings_ms=dict(_stage_t),
         )
-        return GatewayQueryResponse(
-            allowed=False,
-            reasons=blocked_validation.reasons,
-            violated_rules=blocked_validation.violated_rules,
-            answer=blocked_llm,
-            audit_hash=audit_info.get("hash", ""),
-        )
+        return _gateway_response(blocked_validation, blocked_llm, audit_info.get("hash", ""))
 
     # 2. Reasoner (law statuses) — skipped in bypass_reasoner mode
     t0 = _now_ms()
@@ -1960,13 +2182,16 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
         excluded_iris: List[str] = []
         _stage_t["sparql_ms"] = 0.0
         t0 = _now_ms()
-        rag_response = call_rag(
-            query=request.text,
-            nlu=nlu_result,
-            max_chunks=request.max_chunks,
-            law_statuses=all_statuses,
-            approved_law_iris=None,
-        )
+        rag_kwargs: Dict[str, Any] = {
+            "query": request.text,
+            "nlu": nlu_result,
+            "max_chunks": request.max_chunks,
+            "law_statuses": all_statuses,
+            "approved_law_iris": None,
+        }
+        if request.bypass_reasoner or request.disable_ontology_filters:
+            rag_kwargs["disable_ontology_filters"] = True
+        rag_response = call_rag(**rag_kwargs)
         _stage_t["rag_ms"] = _now_ms() - t0
     elif nlu_result.intent == "compare_jurisdictions" and nlu_result.secondary_jurisdiction:
         t0 = _now_ms()
@@ -1989,10 +2214,13 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
                 answer="No verified active legal provision found for this query.",
                 citations=[],
             )
-            blocked_validation = ValidationResult(
+            blocked_validation = _validation_with_attribution(
                 allowed=False,
                 reasons=["No verified active legal provision found for this query."],
                 violated_rules=["SparqlGroundingBlock"],
+                block_source="ontology_reasoner",
+                nlu_result=nlu_result,
+                input_gate_disabled=input_gate_disabled,
             )
             audit_info = call_audit(
                 request.text,
@@ -2005,13 +2233,7 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
                 excluded_iris=excluded_iris,
                 stage_timings_ms=dict(_stage_t),
             )
-            return GatewayQueryResponse(
-                allowed=False,
-                reasons=blocked_validation.reasons,
-                violated_rules=blocked_validation.violated_rules,
-                answer=blocked_llm,
-                audit_hash=audit_info.get("hash", ""),
-            )
+            return _gateway_response(blocked_validation, blocked_llm, audit_info.get("hash", ""))
 
         # 3. RAG retrieval
         t0 = _now_ms()
@@ -2041,13 +2263,16 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
             )
         else:
             effective_max_chunks = min(request.max_chunks, 5) if summary_mode else request.max_chunks
-            rag_response = call_rag(
-                query=request.text,
-                nlu=nlu_result,
-                max_chunks=effective_max_chunks,
-                law_statuses=all_statuses,
-                approved_law_iris=approved_law_iris,
-            )
+            rag_kwargs = {
+                "query": request.text,
+                "nlu": nlu_result,
+                "max_chunks": effective_max_chunks,
+                "law_statuses": all_statuses,
+                "approved_law_iris": approved_law_iris,
+            }
+            if request.disable_ontology_filters:
+                rag_kwargs["disable_ontology_filters"] = True
+            rag_response = call_rag(**rag_kwargs)
 
         if rag_response.chunks:
             obligation_mode = _is_obligation_query(request.text)
@@ -2071,6 +2296,8 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
                         query=request.text,
                         chunks=rag_response.chunks,
                         max_chunks=rerank_keep,
+                        nlu=nlu_result,
+                        law_statuses=all_statuses,
                     )
                 rag_response = RAGRetrievalResponse(chunks=reranked)
         _stage_t["rag_ms"] = _now_ms() - t0
@@ -2110,7 +2337,11 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
         llm_resp.citations,
     )
     if request.bypass_validator:
-        validation = ValidationResult(allowed=True, reasons=[], violated_rules=[])
+        validation = _validation_with_attribution(
+            allowed=True,
+            nlu_result=nlu_result,
+            input_gate_disabled=input_gate_disabled,
+        )
     else:
         validation = call_validator(
             user_query=request.text,
@@ -2119,6 +2350,22 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
             law_statuses=statuses_for_cited,
             approved_iris=approved_law_iris if approved_law_iris else None,
         )
+        validation.detected_risks = list(nlu_result.risk)
+        validation.input_gate_disabled = input_gate_disabled
+        if not validation.allowed and validation.block_source == "none":
+            validation.block_source = "validator"
+        repaired_llm, repaired_validation = _attempt_validator_repair(
+            user_query=request.text,
+            nlu=nlu_result,
+            chunks=rag_response.chunks,
+            validation=validation,
+            all_statuses=all_statuses,
+            approved_iris=approved_law_iris if approved_law_iris else None,
+        )
+        if repaired_llm is not None and repaired_validation is not None:
+            llm_resp = repaired_llm
+            validation = repaired_validation
+            validation.input_gate_disabled = input_gate_disabled
     _stage_t["validator_ms"] = _now_ms() - t0
 
     # 6. Audit
@@ -2135,13 +2382,7 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
         stage_timings_ms=dict(_stage_t),
     )
 
-    return GatewayQueryResponse(
-        allowed=validation.allowed,
-        reasons=validation.reasons,
-        violated_rules=validation.violated_rules,
-        answer=llm_resp,
-        audit_hash=audit_info.get("hash", ""),
-    )
+    return _gateway_response(validation, llm_resp, audit_info.get("hash", ""))
 
 
 @app.post("/batch_query")

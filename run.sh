@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Entry point to run the current state of the project:
 # 1. Ensure Python venv and dependencies
-# 2. Select/check LLM provider (ollama or gemini)
+# 2. Select/check LLM provider
 # 3. Optionally run tests locally (via venv)
 # 4. Start GraphDB and bootstrap its repository
 # 5. Build and start the remaining services via Docker Compose
@@ -24,19 +24,20 @@ fi
 REQUESTED_PROVIDER="${1:-${LLM_PROVIDER:-ollama}}"
 LLM_PROVIDER="$(printf '%s' "${REQUESTED_PROVIDER}" | tr '[:upper:]' '[:lower:]')"
 case "${LLM_PROVIDER}" in
-  ollama|gemini|openrouter)
+  ollama|gemini|openrouter|claude|anthropic)
     export LLM_PROVIDER
     ;;
   -h|--help|help)
-    echo "Usage: ./run.sh [ollama|gemini|openrouter]"
+    echo "Usage: ./run.sh [ollama|gemini|openrouter|claude]"
     echo "       ./run.sh ollama       # local Ollama backend"
     echo "       ./run.sh gemini       # Gemini API backend; requires GEMINI_API_KEY in .env"
     echo "       ./run.sh openrouter   # OpenRouter API backend; requires OPENROUTER_API_KEY in .env"
+    echo "       ./run.sh claude       # Anthropic Claude API backend; requires ANTHROPIC_API_KEY or CLAUDE_API_KEY in .env"
     exit 0
     ;;
   *)
     echo "Error: unsupported LLM provider '${REQUESTED_PROVIDER}'." >&2
-    echo "Usage: ./run.sh [ollama|gemini|openrouter]" >&2
+    echo "Usage: ./run.sh [ollama|gemini|openrouter|claude]" >&2
     exit 1
     ;;
 esac
@@ -81,6 +82,14 @@ elif [ "${LLM_PROVIDER}" = "openrouter" ]; then
   if [ -z "${OPENROUTER_API_KEY:-}" ] || [ "${OPENROUTER_API_KEY:-}" = "replace_with_your_openrouter_key" ]; then
     echo "Error: OPENROUTER_API_KEY is not set in .env." >&2
     echo "       Add your key to .env, then run: ./run.sh openrouter" >&2
+    exit 1
+  fi
+elif [ "${LLM_PROVIDER}" = "claude" ] || [ "${LLM_PROVIDER}" = "anthropic" ]; then
+  echo "==> Checking Anthropic API key"
+  CLAUDE_KEY="${ANTHROPIC_API_KEY:-${CLAUDE_API_KEY:-}}"
+  if [ -z "${CLAUDE_KEY}" ] || [ "${CLAUDE_KEY}" = "replace_with_your_anthropic_key" ]; then
+    echo "Error: ANTHROPIC_API_KEY or CLAUDE_API_KEY is not set in .env." >&2
+    echo "       Add your key to .env, then run: ./run.sh claude" >&2
     exit 1
   fi
 fi
