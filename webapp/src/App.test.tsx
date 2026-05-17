@@ -49,7 +49,12 @@ describe("App", () => {
   });
 
   it("supports PDF ingest workflow: upload then commit", async () => {
+    // IngestView fetches /ingest/law-profiles on mount (Fix 7.9) — mock that first.
     const mockFetch = jest.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => [] as any // law-profiles response (empty — triggers fallback list)
+      })
       .mockResolvedValueOnce({
         ok: true,
         text: async () => "",
@@ -101,13 +106,57 @@ describe("App", () => {
     expect(screen.getByText("Indexed chunks: 12")).toBeInTheDocument();
     expect(screen.getByText("Vector upserts: 34")).toBeInTheDocument();
 
-    expect(mockFetch).toHaveBeenCalledTimes(2);
-    const firstUrl = String(mockFetch.mock.calls[0][0]);
-    const secondUrl = String(mockFetch.mock.calls[1][0]);
-    expect(firstUrl).toContain("/ingest/upload");
-    expect(secondUrl).toContain("/ingest/commit/sess-1");
+    // 3 fetches: law-profiles (on mount), upload, commit.
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    const allUrls = mockFetch.mock.calls.map((c: any[]) => String(c[0]));
+    expect(allUrls.some((u: string) => u.includes("/ingest/law-profiles"))).toBe(true);
+    expect(allUrls.some((u: string) => u.includes("/ingest/upload"))).toBe(true);
+    expect(allUrls.some((u: string) => u.includes("/ingest/commit/sess-1"))).toBe(true);
 
     expect(screen.queryByRole("button", { name: /Commit ontology/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Index vectors/i })).not.toBeInTheDocument();
+  });
+
+  it("submits distinct HIPAA and HITECH law family hints", async () => {
+    const mockFetch = jest.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => [
+          { law_family: "HIPAA", jurisdiction: "US_HIPAA", legal_instrument: "HIPAA", citation_patterns: [], provision_map: {}, iri_keywords: [], query_label_aliases: [], jurisdiction_aliases: [], supersession_query_patterns: [], conflict_law_pairs: [], consent_article_numbers: [], builtin: true },
+          { law_family: "HITECH", jurisdiction: "US_HIPAA", legal_instrument: "HITECH Act", citation_patterns: [], provision_map: {}, iri_keywords: [], query_label_aliases: [], jurisdiction_aliases: [], supersession_query_patterns: [], conflict_law_pairs: [], consent_article_numbers: [], builtin: true },
+        ] as any
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => "",
+        json: async () => ({
+          session_id: "sess-hitech",
+          text: "Sec. 13402 breach notification",
+          jurisdiction_hint: "US_HIPAA",
+          law_family_hint: "HITECH",
+          language: null,
+          file_path: "/tmp/hitech.txt",
+        }) as any
+      });
+
+    (global as any).fetch = mockFetch;
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /Ingest Laws/i }));
+
+    const fileInput = screen.getByLabelText(/PDF File/i) as HTMLInputElement;
+    const pdfFile = new File(["dummy pdf content"], "hipaa2009.pdf", {
+      type: "application/pdf"
+    });
+    fireEvent.change(fileInput, { target: { files: [pdfFile] } });
+
+    const lawProfileSelect = await screen.findByLabelText(/Law profile/i);
+    fireEvent.change(lawProfileSelect, { target: { value: "HITECH" } });
+    fireEvent.click(screen.getByRole("button", { name: /Upload PDF/i }));
+
+    expect(await screen.findByText("sess-hitech")).toBeInTheDocument();
+    const uploadBody = mockFetch.mock.calls[1][1].body as FormData;
+    expect(uploadBody.get("law_family_hint")).toBe("HITECH");
+    expect(uploadBody.get("jurisdiction_hint")).toBe("US_HIPAA");
   });
 });

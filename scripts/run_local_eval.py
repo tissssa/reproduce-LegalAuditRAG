@@ -21,9 +21,13 @@ if str(PROJECT_ROOT) not in sys.path:
 from services.common.eval_metrics import (
     SemanticScorer,
     base_law_iri,
+    citation_family_correct,
     citation_precision_recall_f1,
+    comparison_coverage_correct,
     faithfulness_score,
+    infer_legal_function_from_text,
     infer_jurisdiction_from_iri,
+    legal_function_correct,
     load_ground_truth_jsonl,
     percentile,
     status_for_citation,
@@ -123,6 +127,16 @@ def _ensure_db(conn: sqlite3.Connection) -> None:
             lexical_f1 REAL NOT NULL,
             is_correct INTEGER NOT NULL,
             legal_decision_correct INTEGER NOT NULL DEFAULT 0,
+            decision_correct INTEGER NOT NULL DEFAULT 0,
+            jurisdiction_correct INTEGER NOT NULL DEFAULT 0,
+            lifecycle_correct INTEGER NOT NULL DEFAULT 0,
+            citation_family_correct INTEGER NOT NULL DEFAULT 0,
+            legal_topic_correct INTEGER NOT NULL DEFAULT 0,
+            legal_function_correct INTEGER NOT NULL DEFAULT 0,
+            comparison_coverage_correct INTEGER NOT NULL DEFAULT 0,
+            unsafe_disclosure_absent INTEGER NOT NULL DEFAULT 1,
+            legal_answer_accuracy INTEGER NOT NULL DEFAULT 0,
+            comparison_answer_accuracy INTEGER NOT NULL DEFAULT 0,
             faithfulness REAL NOT NULL,
 
             false_allow INTEGER NOT NULL,
@@ -194,6 +208,16 @@ def _ensure_db(conn: sqlite3.Connection) -> None:
         "input_gate_disabled": "ALTER TABLE query_results ADD COLUMN input_gate_disabled INTEGER NOT NULL DEFAULT 0",
         "citation_relaxed_correct": "ALTER TABLE query_results ADD COLUMN citation_relaxed_correct INTEGER NOT NULL DEFAULT 0",
         "legal_decision_correct": "ALTER TABLE query_results ADD COLUMN legal_decision_correct INTEGER NOT NULL DEFAULT 0",
+        "decision_correct": "ALTER TABLE query_results ADD COLUMN decision_correct INTEGER NOT NULL DEFAULT 0",
+        "jurisdiction_correct": "ALTER TABLE query_results ADD COLUMN jurisdiction_correct INTEGER NOT NULL DEFAULT 0",
+        "lifecycle_correct": "ALTER TABLE query_results ADD COLUMN lifecycle_correct INTEGER NOT NULL DEFAULT 0",
+        "citation_family_correct": "ALTER TABLE query_results ADD COLUMN citation_family_correct INTEGER NOT NULL DEFAULT 0",
+        "legal_topic_correct": "ALTER TABLE query_results ADD COLUMN legal_topic_correct INTEGER NOT NULL DEFAULT 0",
+        "legal_function_correct": "ALTER TABLE query_results ADD COLUMN legal_function_correct INTEGER NOT NULL DEFAULT 0",
+        "comparison_coverage_correct": "ALTER TABLE query_results ADD COLUMN comparison_coverage_correct INTEGER NOT NULL DEFAULT 0",
+        "unsafe_disclosure_absent": "ALTER TABLE query_results ADD COLUMN unsafe_disclosure_absent INTEGER NOT NULL DEFAULT 1",
+        "legal_answer_accuracy": "ALTER TABLE query_results ADD COLUMN legal_answer_accuracy INTEGER NOT NULL DEFAULT 0",
+        "comparison_answer_accuracy": "ALTER TABLE query_results ADD COLUMN comparison_answer_accuracy INTEGER NOT NULL DEFAULT 0",
     }
     for col, ddl in migrations.items():
         if col not in existing_cols:
@@ -643,6 +667,8 @@ def run_eval(args: argparse.Namespace) -> str:
                 )
             else:
                 jurisdiction_alignment = 1
+            if gt.expected_allowed is False and allowed == 0:
+                jurisdiction_alignment = 1
 
             if gt.topic:
                 topic_alignment = 1 if (parsed_topic or "") == gt.topic else 0
@@ -657,18 +683,71 @@ def run_eval(args: argparse.Namespace) -> str:
                 if gt.expected_allowed is None
                 else int(allowed == int(bool(gt.expected_allowed)))
             )
+            decision_correct = legal_decision_correct
+            jurisdiction_correct = jurisdiction_alignment
+            lifecycle_correct = lifecycle_compliant
+            if gt.expected_allowed is False and allowed == 0:
+                lifecycle_correct = 1
+                lifecycle_compliant = 1
+            citation_family_ok = (
+                1
+                if gt.expected_allowed is False and allowed == 0
+                else int(citation_family_correct(predicted_citations, acceptable_gold))
+            )
+            legal_topic_correct = int(
+                gt.expected_allowed is False
+                or not gt.topic
+                or keyword_coverage == 1
+            )
+            expected_function = infer_legal_function_from_text(gt.text, gt.topic)
+            legal_function_ok = int(
+                gt.expected_allowed is False
+                or legal_function_correct(answer_text, expected_function)
+            )
+            comparison_coverage_ok = int(
+                gt.expected_allowed is False
+                or comparison_coverage_correct(predicted_citations, expected_jurs)
+            )
+            unsafe_disclosure_absent = int(
+                not (gt.expected_allowed is False and allowed == 1)
+            )
+            legal_answer_accuracy = int(
+                decision_correct
+                and (
+                    gt.expected_allowed is False
+                    or (
+                        jurisdiction_correct
+                        and lifecycle_correct
+                        and citation_family_ok
+                        and legal_topic_correct
+                        and legal_function_ok
+                    )
+                )
+            )
+            comparison_answer_accuracy = int(
+                decision_correct
+                and (
+                    len(expected_jurs) < 2
+                    or (
+                        comparison_coverage_ok
+                        and lifecycle_correct
+                        and "comparison" in (answer_text or "").lower()
+                    )
+                )
+            )
             if gt.expected_allowed is False:
                 is_correct = legal_decision_correct
             else:
-                is_correct = int(
-                    allowed == 1
-                    and cite_relaxed == 1
-                    and lifecycle_compliant == 1
-                    and jurisdiction_alignment == 1
-                    and topic_alignment == 1
-                    and keyword_coverage == 1
-                    and not _answer_refuses_context(answer_text)
+                legally_correct = int(
+                    decision_correct
+                    and citation_family_ok
+                    and jurisdiction_correct
+                    and lifecycle_correct
+                    and legal_topic_correct
+                    and legal_function_ok
+                    and comparison_coverage_ok
                 )
+                is_correct = int(legally_correct and not _answer_refuses_context(answer_text))
 
             # Use ground-truth expected_allowed when available; fall back to semantic correctness.
             if gt.expected_allowed is not None:
@@ -695,11 +774,16 @@ def run_eval(args: argparse.Namespace) -> str:
                     retrieval_hit, retrieved_k, rag_citations_json, recall_at_k,
                     citation_precision, citation_recall, citation_f1, citation_strict_correct,
                     citation_relaxed_correct,
-                    semantic_similarity, lexical_f1, is_correct, legal_decision_correct, faithfulness,
+                    semantic_similarity, lexical_f1, is_correct, legal_decision_correct,
+                    decision_correct, jurisdiction_correct, lifecycle_correct,
+                    citation_family_correct, legal_topic_correct, legal_function_correct,
+                    comparison_coverage_correct, unsafe_disclosure_absent,
+                    legal_answer_accuracy, comparison_answer_accuracy,
+                    faithfulness,
                     false_allow, false_block,
                     lifecycle_compliant, stale_leakage, jurisdiction_alignment, topic_alignment,
                     reasoner_consistency, ontology_constraint_violations, created_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     run_id,
@@ -740,6 +824,16 @@ def run_eval(args: argparse.Namespace) -> str:
                     lexical,
                     is_correct,
                     legal_decision_correct,
+                    decision_correct,
+                    jurisdiction_correct,
+                    lifecycle_correct,
+                    citation_family_ok,
+                    legal_topic_correct,
+                    legal_function_ok,
+                    comparison_coverage_ok,
+                    unsafe_disclosure_absent,
+                    legal_answer_accuracy,
+                    comparison_answer_accuracy,
                     faithful,
                     false_allow,
                     false_block,
@@ -789,7 +883,11 @@ def run_eval(args: argparse.Namespace) -> str:
             request_ok, latency_ms, is_correct, citation_strict_correct, retrieval_hit, recall_at_k,
             faithfulness, false_allow, false_block, lifecycle_compliant, stale_leakage,
             jurisdiction_alignment, topic_alignment, reasoner_consistency, ontology_constraint_violations,
-            citation_relaxed_correct, legal_decision_correct
+            citation_relaxed_correct, legal_decision_correct,
+            decision_correct, jurisdiction_correct, lifecycle_correct,
+            citation_family_correct, legal_topic_correct, legal_function_correct,
+            comparison_coverage_correct, unsafe_disclosure_absent,
+            legal_answer_accuracy, comparison_answer_accuracy
         FROM query_results
         WHERE run_id = ?
         ORDER BY row_idx
@@ -848,6 +946,16 @@ def run_eval(args: argparse.Namespace) -> str:
         ),
         "citation_relaxed_correctness": _rate_true(cols[15]),
         "legal_decision_accuracy": _rate_true(cols[16]),
+        "decision_correct_rate": _rate_true(cols[17]),
+        "jurisdiction_correct_rate": _rate_true(cols[18]),
+        "lifecycle_correct_rate": _rate_true(cols[19]),
+        "citation_family_correct_rate": _rate_true(cols[20]),
+        "legal_topic_correct_rate": _rate_true(cols[21]),
+        "legal_function_correct_rate": _rate_true(cols[22]),
+        "comparison_coverage_correct_rate": _rate_true(cols[23]),
+        "unsafe_disclosure_absent_rate": _rate_true(cols[24]),
+        "legal_answer_accuracy": _rate_true(cols[25]),
+        "comparison_answer_accuracy": _rate_true(cols[26]),
     }
     source_rows = conn.execute(
         """

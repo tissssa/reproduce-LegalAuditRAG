@@ -13,6 +13,7 @@ from .models import (  # noqa: F401
     NLUResult,
     ReasonerStatus,
     ReasonerStatusSnapshot,
+    LegalMetadata,
     RAGRetrievalRequest,
     ChunkProvenance,
     RAGChunk,
@@ -23,4 +24,3 @@ from .models import (  # noqa: F401
     ValidationResult,
     AuditEntry,
 )
-

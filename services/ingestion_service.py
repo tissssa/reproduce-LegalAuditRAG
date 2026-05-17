@@ -7,6 +7,7 @@ import re
 import threading
 import tempfile
 import uuid
+from dataclasses import dataclass, field
 from io import BytesIO
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +26,14 @@ from services.common.ingestion_extraction import (
     extract_laws_and_articles,
 )
 from services.common.ingestion_graphdb import push_law_graph_to_graphdb
+from services.common.legal_metadata import (
+    LAW_PROFILES,
+    _BUILTIN_PROFILES,
+    _CONFIG_PATH,
+    _profile_from_dict,
+    classify_legal_metadata,
+    reload_profiles,
+)
 from services.common.ingestion_rdf import (
     add_supersession_triple,
     build_law_graph,
@@ -260,6 +269,7 @@ _INVALID_ARTICLE_NUMBER_RE = re.compile(
     r"^(?:shall|apply|applies|general|title|part|subtitle|section|article|the|and|or)$",
     re.IGNORECASE,
 )
+_MALFORMED_SINGLE_LETTER_SECTION_RE = re.compile(r"^[A-Za-z]$")
 _VALID_ARTICLE_NUMBER_RE = re.compile(
     r"^(?:\d+[A-Za-z]?(?:[.\-]\d+[A-Za-z]?)*(?:\([a-z]\))?|[IVXLCDM]+)$",
     re.IGNORECASE,
@@ -338,11 +348,73 @@ def _deduplicate_articles_by_number(laws: List[ExtractedLaw]) -> List[ExtractedL
                     articles=articles,
                     effective_date=law.effective_date,
                     expiry_date=law.expiry_date,
+                    lifecycle_status=law.lifecycle_status,
+                    superseded_by_law_ids=list(law.superseded_by_law_ids),
                 )
             )
 
     if dropped:
         logger.warning("Dropped %d duplicate extracted articles before ontology commit.", dropped)
+    return cleaned
+
+
+_HITECH_ALLOWED_SECTION_RE = re.compile(r"^134(?:0[0-9]|1[0-1]|2[1-4])(?:\([a-z0-9]+\))?$", re.IGNORECASE)
+_HITECH_STOP_RE = re.compile(
+    r"\b(?:TITLE\s+XIV|STATE\s+FISCAL\s+STABILIZATION|SEC\.\s*14001|SECTION\s+14001)\b",
+    re.IGNORECASE,
+)
+
+
+def _filter_articles_for_ingestion_scope(laws: List[ExtractedLaw]) -> List[ExtractedLaw]:
+    """
+    Remove extraction artifacts and out-of-scope sections before ontology writes.
+
+    The HITECH source is commonly a slice of H.R. 1 / ARRA.  Even when users
+    upload the intended range, the last page can include the next title.  Keep
+    only HITECH privacy/security provisions (13400-13411 and 13421-13424) and
+    reject one-letter OCR/line-wrap artifacts such as ``i`` and ``m``.
+    """
+
+    cleaned: List[ExtractedLaw] = []
+    dropped_malformed = 0
+    dropped_scope = 0
+    for law in laws:
+        signature = _document_signature_for_law_id(law.law_id)
+        allowed_article_patterns = signature.allowed_article_patterns if signature is not None else ()
+        stop_patterns = signature.stop_patterns if signature is not None else ()
+        articles: list[ExtractedArticle] = []
+        for article in law.articles:
+            number = (article.article_number or "").strip()
+            body = f"{article.title}\n{article.text}"
+            if _MALFORMED_SINGLE_LETTER_SECTION_RE.match(number):
+                dropped_malformed += 1
+                continue
+            if allowed_article_patterns and not any(pattern.match(number) for pattern in allowed_article_patterns):
+                dropped_scope += 1
+                continue
+            if any(pattern.search(body) for pattern in stop_patterns):
+                dropped_scope += 1
+                continue
+            articles.append(article)
+
+        if articles:
+            cleaned.append(
+                ExtractedLaw(
+                    country_code=law.country_code,
+                    law_id=law.law_id,
+                    title=law.title,
+                    articles=articles,
+                    effective_date=law.effective_date,
+                    expiry_date=law.expiry_date,
+                    lifecycle_status=law.lifecycle_status,
+                    superseded_by_law_ids=list(law.superseded_by_law_ids),
+                )
+            )
+
+    if dropped_malformed:
+        logger.warning("Dropped %d malformed one-letter article/section artifacts.", dropped_malformed)
+    if dropped_scope:
+        logger.warning("Dropped %d articles outside the detected law profile scope.", dropped_scope)
     return cleaned
 
 
@@ -534,6 +606,8 @@ def _drop_empty_articles(laws: List[ExtractedLaw]) -> List[ExtractedLaw]:
                     articles=articles,
                     effective_date=law.effective_date,
                     expiry_date=law.expiry_date,
+                    lifecycle_status=law.lifecycle_status,
+                    superseded_by_law_ids=list(law.superseded_by_law_ids),
                 )
             )
 
@@ -590,6 +664,8 @@ def _repair_or_drop_empty_articles_with_llm(
                     articles=articles,
                     effective_date=law.effective_date,
                     expiry_date=law.expiry_date,
+                    lifecycle_status=law.lifecycle_status,
+                    superseded_by_law_ids=list(law.superseded_by_law_ids),
                 )
             )
 
@@ -743,6 +819,8 @@ def _split_merged_articles_with_llm(laws: List[ExtractedLaw]) -> List[ExtractedL
                 articles=new_articles,
                 effective_date=law.effective_date,
                 expiry_date=law.expiry_date,
+                lifecycle_status=law.lifecycle_status,
+                superseded_by_law_ids=list(law.superseded_by_law_ids),
             )
         )
 
@@ -755,21 +833,25 @@ def _prepare_extracted_laws_for_ingestion(
     laws: List[ExtractedLaw],
     source_text: str,
 ) -> List[ExtractedLaw]:
+    original_article_count = sum(len(law.articles) for law in laws)
+    laws = _filter_articles_for_ingestion_scope(laws)
     laws = _deduplicate_articles_by_number(laws)
     if _llm_ingestion_split_enabled():
         laws = _split_merged_articles_with_llm(laws)
+        laws = _filter_articles_for_ingestion_scope(laws)
         laws = _deduplicate_articles_by_number(laws)
     if _llm_ingestion_repair_enabled():
         cleaned = _repair_or_drop_empty_articles_with_llm(laws, source_text)
     else:
         cleaned = _drop_empty_articles(laws)
+    cleaned = _filter_articles_for_ingestion_scope(cleaned)
     cleaned = _deduplicate_articles_by_number(cleaned)
-    if laws and not cleaned:
+    if (laws or original_article_count) and not cleaned:
         raise HTTPException(
             status_code=422,
             detail={
                 "message": "No extractable article text was found after removing heading-only sections.",
-                "issues": ["All extracted article candidates were missing textContent."],
+                "issues": ["All extracted article candidates were missing textContent or were outside ingestion scope."],
             },
         )
     _verify_extracted_laws_for_ingestion(cleaned, source_text)
@@ -779,6 +861,9 @@ def _prepare_extracted_laws_for_ingestion(
 def _basic_article_extraction_issues(laws: List[ExtractedLaw]) -> List[str]:
     issues: List[str] = []
     for law in laws:
+        signature = _document_signature_for_law_id(law.law_id)
+        allowed_article_patterns = signature.allowed_article_patterns if signature is not None else ()
+        stop_patterns = signature.stop_patterns if signature is not None else ()
         if not law.country_code or not law.law_id:
             issues.append(f"{law.title or 'law'} is missing country_code or law_id.")
         seen_numbers: set[str] = set()
@@ -789,7 +874,11 @@ def _basic_article_extraction_issues(laws: List[ExtractedLaw]) -> List[str]:
             text = (article.text or "").strip()
             if not number:
                 issues.append(f"{label} is missing article_number.")
-            elif _INVALID_ARTICLE_NUMBER_RE.match(number) or not _VALID_ARTICLE_NUMBER_RE.match(number):
+            elif (
+                _MALFORMED_SINGLE_LETTER_SECTION_RE.match(number)
+                or _INVALID_ARTICLE_NUMBER_RE.match(number)
+                or not _VALID_ARTICLE_NUMBER_RE.match(number)
+            ):
                 issues.append(f"{label} has invalid article_number {number!r}.")
             else:
                 normalised_number = _normalise_article_number(number)
@@ -800,6 +889,10 @@ def _basic_article_extraction_issues(laws: List[ExtractedLaw]) -> List[str]:
                 issues.append(f"{label} is missing title.")
             if not text:
                 issues.append(f"{label} is missing textContent.")
+            if allowed_article_patterns and not any(pattern.match(number) for pattern in allowed_article_patterns):
+                issues.append(f"{label} is outside {law.law_id} ingestion scope.")
+            if any(pattern.search(f"{title}\n{text}") for pattern in stop_patterns):
+                issues.append(f"{label} contains text outside {law.law_id} ingestion scope.")
     return issues
 
 
@@ -908,6 +1001,10 @@ class UploadRequest(BaseModel):
         None,
         description="Optional language hint (e.g. 'en', 'ar').",
     )
+    law_family_hint: Optional[str] = Field(
+        None,
+        description="Optional law profile/family hint (e.g. 'HIPAA', 'HITECH', 'GDPR').",
+    )
     file_path: Optional[str] = Field(
         None,
         description="Filesystem path to the uploaded document, if any.",
@@ -920,6 +1017,7 @@ class PreviewResponse(BaseModel):
     session_id: str
     text: str
     jurisdiction_hint: Optional[str]
+    law_family_hint: Optional[str] = None
     language: Optional[str]
     file_path: Optional[str] = None
 
@@ -958,6 +1056,97 @@ class SyncResult(BaseModel):
     deleted: int
     upserted: int
     unchanged: int
+
+
+class LawProfileRequest(BaseModel):
+    """Body for POST /law-profile — create a user-defined law profile."""
+
+    law_family: str = Field(..., description="Short identifier, e.g. 'CCPA'.")
+    jurisdiction: str = Field(..., description="Canonical jurisdiction string, e.g. 'US_CCPA'.")
+    legal_instrument: str = Field(..., description="Full legal name, e.g. 'California Consumer Privacy Act'.")
+    citation_patterns: List[str] = Field(default_factory=list, description="Regex strings for citation detection.")
+    provision_map: Dict[str, Any] = Field(default_factory=dict, description="Map of section numbers to ProvisionRule dicts.")
+    iri_keywords: List[str] = Field(default_factory=list)
+    query_label_aliases: List[str] = Field(default_factory=list)
+    jurisdiction_aliases: List[str] = Field(default_factory=list)
+    supersession_query_patterns: List[str] = Field(default_factory=list)
+    conflict_law_pairs: List[List[str]] = Field(default_factory=list)
+    consent_article_numbers: List[str] = Field(default_factory=list)
+    document_law_id: Optional[str] = None
+    document_strong_patterns: List[str] = Field(default_factory=list)
+    document_allowed_article_patterns: List[str] = Field(default_factory=list)
+    document_stop_patterns: List[str] = Field(default_factory=list)
+    default_lifecycle_status: str = "Active"
+    superseded_by_law_ids: List[str] = Field(default_factory=list)
+
+
+class LawProfileResponse(BaseModel):
+    """Serialisable representation of a LawProfile for API responses."""
+
+    law_family: str
+    jurisdiction: str
+    legal_instrument: str
+    citation_patterns: List[str]
+    provision_map: Dict[str, Any]
+    iri_keywords: List[str]
+    query_label_aliases: List[str]
+    jurisdiction_aliases: List[str]
+    supersession_query_patterns: List[str]
+    conflict_law_pairs: List[List[str]]
+    consent_article_numbers: List[str]
+    document_law_id: Optional[str] = None
+    document_strong_patterns: List[str] = Field(default_factory=list)
+    document_allowed_article_patterns: List[str] = Field(default_factory=list)
+    document_stop_patterns: List[str] = Field(default_factory=list)
+    default_lifecycle_status: str = "Active"
+    superseded_by_law_ids: List[str] = Field(default_factory=list)
+    builtin: bool = False
+    is_builtin: bool = False
+
+
+def _serialise_profile(profile, builtin: bool = False) -> LawProfileResponse:
+    return LawProfileResponse(
+        law_family=profile.law_family,
+        jurisdiction=profile.jurisdiction,
+        legal_instrument=profile.legal_instrument,
+        citation_patterns=[p.pattern for p in profile.citation_patterns],
+        provision_map={
+            k: {
+                "legal_topic": v.legal_topic,
+                "legal_function": v.legal_function,
+                "legal_instrument": v.legal_instrument,
+            }
+            for k, v in profile.provision_map.items()
+        },
+        iri_keywords=list(profile.iri_keywords),
+        query_label_aliases=list(profile.query_label_aliases),
+        jurisdiction_aliases=list(profile.jurisdiction_aliases),
+        supersession_query_patterns=list(profile.supersession_query_patterns),
+        conflict_law_pairs=[list(pair) for pair in profile.conflict_law_pairs],
+        consent_article_numbers=sorted(profile.consent_article_numbers),
+        document_law_id=profile.document_law_id,
+        document_strong_patterns=[p.pattern for p in profile.document_strong_patterns],
+        document_allowed_article_patterns=[p.pattern for p in profile.document_allowed_article_patterns],
+        document_stop_patterns=[p.pattern for p in profile.document_stop_patterns],
+        default_lifecycle_status=profile.default_lifecycle_status,
+        superseded_by_law_ids=list(profile.superseded_by_law_ids),
+        builtin=builtin,
+        is_builtin=builtin,
+    )
+
+
+def _load_raw_user_profiles() -> List[Dict[str, Any]]:
+    if not _CONFIG_PATH.exists():
+        return []
+    try:
+        return json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+def _save_raw_user_profiles(profiles: List[Dict[str, Any]]) -> None:
+    _CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _CONFIG_PATH.write_text(json.dumps(profiles, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 app = FastAPI(
@@ -1021,6 +1210,282 @@ def _llm_ingestion_batch_size() -> int:
 _SESSIONS: Dict[str, UploadRequest] = {}
 
 
+@dataclass(frozen=True)
+class DocumentProfileSignature:
+    law_id: str
+    law_family: str
+    jurisdiction: str
+    lifecycle_status: str
+    strong_patterns: tuple[re.Pattern[str], ...] = field(default_factory=tuple)
+    citation_patterns: tuple[re.Pattern[str], ...] = field(default_factory=tuple)
+    article_number_pattern: re.Pattern[str] | None = None
+    allowed_article_patterns: tuple[re.Pattern[str], ...] = field(default_factory=tuple)
+    stop_patterns: tuple[re.Pattern[str], ...] = field(default_factory=tuple)
+    filename_patterns: tuple[re.Pattern[str], ...] = field(default_factory=tuple)
+    superseded_by_law_ids: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class DocumentProfileMatch:
+    law_id: str
+    law_family: str
+    jurisdiction: str
+    lifecycle_status: str
+    score: float
+    evidence: tuple[str, ...]
+
+
+_DOCUMENT_PROFILE_SIGNATURES: tuple[DocumentProfileSignature, ...] = (
+    DocumentProfileSignature(
+        law_id="HIPAA_CFR_164",
+        law_family="HIPAA",
+        jurisdiction="US_HIPAA",
+        lifecycle_status="Active",
+        strong_patterns=(
+            re.compile(r"\bpart\s+164\b", re.IGNORECASE),
+            re.compile(r"\bsubpart\s+[ce]\s+of\s+part\s+164\b", re.IGNORECASE),
+            re.compile(r"\bsecurity standards for the protection of electronic protected health information\b", re.IGNORECASE),
+            re.compile(r"\bprivacy of individually identifiable health information\b", re.IGNORECASE),
+        ),
+        citation_patterns=(
+            re.compile(r"(?:§|\bsection\b)?\s*164\.\d{3}(?:\([a-z0-9]+\))?", re.IGNORECASE),
+        ),
+        article_number_pattern=re.compile(r"^164\.\d{3}(?:\([a-z0-9]+\))?$", re.IGNORECASE),
+        allowed_article_patterns=(
+            re.compile(r"^164\.\d{3}(?:\([a-z0-9]+\))?$", re.IGNORECASE),
+        ),
+        filename_patterns=(
+            re.compile(r"\bcfr\b.*\b164\b|\b164\b.*\bcfr\b", re.IGNORECASE),
+        ),
+    ),
+    DocumentProfileSignature(
+        law_id="HIPAA_1996",
+        law_family="HIPAA",
+        jurisdiction="US_HIPAA",
+        lifecycle_status="Superseded",
+        strong_patterns=(
+            re.compile(r"\bpublic\s+law\s+104\s*[-–±]\s*191\b", re.IGNORECASE),
+            re.compile(r"\baug\.?\s+21,\s+1996\b", re.IGNORECASE),
+            re.compile(r"\bhealth insurance portability and accountability act of 1996\b", re.IGNORECASE),
+            re.compile(r"\b104th\s+congress\b", re.IGNORECASE),
+        ),
+        citation_patterns=(
+            re.compile(r"\bsec(?:tion)?\.?\s+\d{1,5}[a-z]?(?:\([a-z0-9]+\))?", re.IGNORECASE),
+        ),
+        article_number_pattern=re.compile(r"^\d{1,5}[a-z]?(?:\([a-z0-9]+\))?$", re.IGNORECASE),
+        allowed_article_patterns=(
+            re.compile(r"^\d{1,5}[a-z]?(?:\([a-z0-9]+\))?$", re.IGNORECASE),
+        ),
+        filename_patterns=(
+            re.compile(r"\bhip+a?a?\b.*\b1996\b|\b1996\b.*\bhip+a?a?\b", re.IGNORECASE),
+        ),
+        superseded_by_law_ids=("HITECH_2009",),
+    ),
+    DocumentProfileSignature(
+        law_id="HITECH_2009",
+        law_family="HITECH",
+        jurisdiction="US_HIPAA",
+        lifecycle_status="Active",
+        strong_patterns=(
+            re.compile(r"\bhitech\b", re.IGNORECASE),
+            re.compile(r"\bhealth information technology for economic and clinical health\b", re.IGNORECASE),
+            re.compile(r"\bamerican recovery and reinvestment act\b", re.IGNORECASE),
+            re.compile(r"\bpublic\s+law\s+111\s*[-–]\s*5\b", re.IGNORECASE),
+            re.compile(r"\bh\.?\s*r\.?\s*1\b", re.IGNORECASE),
+            re.compile(r"\btitle\s+xiii\b", re.IGNORECASE),
+        ),
+        citation_patterns=(
+            re.compile(r"\b(?:sec(?:tion)?\.?\s*)?134(?:0[0-9]|1[0-1]|2[1-4])(?:\([a-z0-9]+\))?\b", re.IGNORECASE),
+        ),
+        article_number_pattern=re.compile(r"^134(?:0[0-9]|1[0-1]|2[1-4])(?:\([a-z0-9]+\))?$", re.IGNORECASE),
+        allowed_article_patterns=(
+            re.compile(r"^134(?:0[0-9]|1[0-1]|2[1-4])(?:\([a-z0-9]+\))?$", re.IGNORECASE),
+        ),
+        stop_patterns=(_HITECH_STOP_RE,),
+        filename_patterns=(
+            re.compile(r"\bhitech\b|\bhip+a?a?\b.*\b2009\b|\b2009\b.*\bhip+a?a?\b", re.IGNORECASE),
+        ),
+    ),
+    DocumentProfileSignature(
+        law_id="GDPR",
+        law_family="GDPR",
+        jurisdiction="EU",
+        lifecycle_status="Active",
+        strong_patterns=(
+            re.compile(r"\bgeneral data protection regulation\b", re.IGNORECASE),
+            re.compile(r"\bregulation\s*\(eu\)\s*2016/679\b", re.IGNORECASE),
+            re.compile(r"\bgdpr\b", re.IGNORECASE),
+        ),
+        citation_patterns=(
+            re.compile(r"\barticle\s+\d{1,3}\b", re.IGNORECASE),
+            re.compile(r"\bart\.?\s+\d{1,3}\b", re.IGNORECASE),
+        ),
+        article_number_pattern=re.compile(r"^\d{1,3}(?:\([a-z0-9]+\))?$", re.IGNORECASE),
+        allowed_article_patterns=(
+            re.compile(r"^\d{1,3}(?:\([a-z0-9]+\))?$", re.IGNORECASE),
+        ),
+        filename_patterns=(
+            re.compile(r"\bgdpr\b", re.IGNORECASE),
+        ),
+    ),
+)
+
+
+def _normalise_profile_law_id(value: str) -> str:
+    return re.sub(r"[^A-Z0-9]+", "_", (value or "").upper()).strip("_")
+
+
+def _generic_signature_from_law_profile(profile) -> DocumentProfileSignature:
+    law_id = _normalise_profile_law_id(profile.document_law_id or profile.law_family)
+    aliases = [
+        profile.law_family,
+        profile.legal_instrument,
+        *list(profile.query_label_aliases),
+    ]
+    strong_patterns = tuple(profile.document_strong_patterns) or tuple(
+        re.compile(rf"\b{re.escape(alias)}\b", re.IGNORECASE)
+        for alias in aliases
+        if alias and len(str(alias).strip()) >= 2
+    )
+    filename_patterns = tuple(
+        re.compile(rf"\b{re.escape(alias)}\b", re.IGNORECASE)
+        for alias in [profile.law_family, *list(profile.query_label_aliases)]
+        if alias and len(str(alias).strip()) >= 2
+    )
+    return DocumentProfileSignature(
+        law_id=law_id,
+        law_family=profile.law_family,
+        jurisdiction=profile.jurisdiction,
+        strong_patterns=strong_patterns,
+        citation_patterns=tuple(profile.citation_patterns),
+        article_number_pattern=None,
+        allowed_article_patterns=tuple(profile.document_allowed_article_patterns),
+        stop_patterns=tuple(profile.document_stop_patterns),
+        filename_patterns=filename_patterns,
+        lifecycle_status=profile.default_lifecycle_status or "Active",
+        superseded_by_law_ids=tuple(profile.superseded_by_law_ids),
+    )
+
+
+def _document_profile_signatures() -> tuple[DocumentProfileSignature, ...]:
+    signatures: list[DocumentProfileSignature] = list(_DOCUMENT_PROFILE_SIGNATURES)
+    known_law_ids = {signature.law_id.upper() for signature in signatures}
+    for profile in LAW_PROFILES:
+        law_id = _normalise_profile_law_id(profile.document_law_id or profile.law_family)
+        if not law_id or law_id in known_law_ids or profile in _BUILTIN_PROFILES:
+            continue
+        signatures.append(_generic_signature_from_law_profile(profile))
+        known_law_ids.add(law_id)
+    return tuple(signatures)
+
+
+def _document_signature_for_law_id(law_id: str) -> Optional[DocumentProfileSignature]:
+    normalized = _normalise_profile_law_id(law_id)
+    for signature in _document_profile_signatures():
+        if signature.law_id.upper() == normalized:
+            return signature
+    return None
+
+
+def _document_profile_hint_score(signature: DocumentProfileSignature, law_family_hint: str, jurisdiction: str) -> float:
+    score = 0.0
+    normalized_hint = re.sub(r"[^A-Z0-9]+", "_", (law_family_hint or "").upper()).strip("_")
+    if normalized_hint == signature.law_id.upper():
+        score += 12.0
+    elif normalized_hint == signature.law_family.upper():
+        # User-selected exact profiles such as HITECH/GDPR should outweigh
+        # incidental cross-references. HIPAA is a broad family, so keep it weak
+        # and let content distinguish HIPAA public law from HIPAA CFR Part 164.
+        score += 1.0 if normalized_hint == "HIPAA" else 12.0
+    if jurisdiction and jurisdiction == signature.jurisdiction:
+        score += 0.5
+    return score
+
+
+def _score_document_profile(
+    signature: DocumentProfileSignature,
+    *,
+    text: str,
+    normalized_filename: str,
+    law_family_hint: str,
+    jurisdiction: str,
+) -> DocumentProfileMatch:
+    evidence: list[str] = []
+    score = _document_profile_hint_score(signature, law_family_hint, jurisdiction)
+    if score:
+        evidence.append("hint")
+
+    for pattern in signature.strong_patterns:
+        if pattern.search(text):
+            score += 5.0
+            evidence.append(f"strong:{pattern.pattern}")
+
+    citation_matches = 0
+    for pattern in signature.citation_patterns:
+        found = pattern.findall(text)
+        count = len(found)
+        if count:
+            citation_matches += count
+            score += min(9.0, 3.0 + count * 0.25)
+            evidence.append(f"citation:{pattern.pattern}:{count}")
+
+    for pattern in signature.filename_patterns:
+        if pattern.search(normalized_filename):
+            score += 0.5
+            evidence.append(f"filename:{pattern.pattern}")
+
+    if signature.article_number_pattern and citation_matches >= 3:
+        score += 2.0
+        evidence.append("article-pattern")
+
+    return DocumentProfileMatch(
+        law_id=signature.law_id,
+        law_family=signature.law_family,
+        jurisdiction=signature.jurisdiction,
+        lifecycle_status=signature.lifecycle_status,
+        score=score,
+        evidence=tuple(evidence),
+    )
+
+
+def _detect_document_profile(
+    *,
+    text: str,
+    filename: str = "",
+    law_family_hint: str = "",
+    jurisdiction_hint: str = "",
+) -> Optional[DocumentProfileMatch]:
+    content = (text or "")[:12000]
+    normalized_filename = re.sub(r"[^a-z0-9]+", " ", (filename or "").lower())
+    jurisdiction = (jurisdiction_hint or "").upper()
+    matches = sorted(
+        (
+            _score_document_profile(
+                signature,
+                text=content,
+                normalized_filename=normalized_filename,
+                law_family_hint=law_family_hint,
+                jurisdiction=jurisdiction,
+            )
+            for signature in _document_profile_signatures()
+        ),
+        key=lambda item: item.score,
+        reverse=True,
+    )
+    if not matches or matches[0].score < 5.0:
+        return None
+    if len(matches) > 1 and matches[0].score - matches[1].score < 2.0:
+        logger.warning(
+            "Ambiguous law document profile: %s=%.2f vs %s=%.2f",
+            matches[0].law_id,
+            matches[0].score,
+            matches[1].law_id,
+            matches[1].score,
+        )
+        return None
+    return matches[0]
+
+
 def _is_chunk_complete(chunk: Dict[str, Any]) -> bool:
     """
     Ensure the chunk carries jurisdiction, topic, and status before indexing.
@@ -1041,6 +1506,69 @@ def _is_chunk_complete(chunk: Dict[str, Any]) -> bool:
     return True
 
 
+def _lifecycle_status_for_law_id(law_id: str) -> str:
+    signature = _document_signature_for_law_id(law_id)
+    if signature is not None:
+        return signature.lifecycle_status
+    normalized = (law_id or "").upper()
+    if "HIPAA_TEST_PRIVACY_2021" in normalized:
+        return "Deprecated"
+    return "Active"
+
+
+def _annotate_laws_with_document_profile(laws: List[ExtractedLaw]) -> List[ExtractedLaw]:
+    annotated: list[ExtractedLaw] = []
+    for law in laws:
+        signature = _document_signature_for_law_id(law.law_id)
+        lifecycle_status = law.lifecycle_status or (
+            signature.lifecycle_status if signature is not None else _lifecycle_status_for_law_id(law.law_id)
+        )
+        superseded_by_law_ids = list(law.superseded_by_law_ids)
+        if signature is not None:
+            for superseding_law_id in signature.superseded_by_law_ids:
+                if superseding_law_id not in superseded_by_law_ids:
+                    superseded_by_law_ids.append(superseding_law_id)
+        annotated.append(
+            ExtractedLaw(
+                country_code=law.country_code,
+                law_id=law.law_id,
+                title=law.title,
+                articles=law.articles,
+                effective_date=law.effective_date,
+                expiry_date=law.expiry_date,
+                lifecycle_status=lifecycle_status,
+                superseded_by_law_ids=superseded_by_law_ids,
+            )
+        )
+    return annotated
+
+
+def _looks_like_hipaa_cfr_164_document(
+    *,
+    text_lower: str,
+    normalized_filename_lower: str,
+    jurisdiction: str,
+) -> bool:
+    """Detect active HIPAA 45 CFR Part 164 sources at document-routing time."""
+
+    if re.search(r"\b45\s*c\.?f\.?r\.?\s*(?:§|section)?\s*164\.\d{3}\b", text_lower, re.IGNORECASE):
+        return True
+    if re.search(r"(?:^|[^\w])\s*164\.\d{3}\b", text_lower, re.IGNORECASE):
+        return True
+    if "part 164" in text_lower:
+        return True
+    if "security standards for the protection of electronic protected health information" in text_lower:
+        return True
+    if "privacy of individually identifiable health information" in text_lower:
+        return True
+    if jurisdiction == "US_HIPAA" and (
+        ("privacy rule" in text_lower or "security rule" in text_lower) and "164" in text_lower
+    ):
+        return True
+
+    return False
+
+
 def _derive_law_id_for_session(session_id: str, req: UploadRequest) -> str:
     """
     Derive a stable, meaningful law identifier for a session.
@@ -1057,6 +1585,53 @@ def _derive_law_id_for_session(session_id: str, req: UploadRequest) -> str:
     jurisdiction = (req.jurisdiction_hint or "").upper()
     filename_lower = Path(req.file_path).name.lower() if req.file_path else ""
     normalized_filename_lower = re.sub(r"[^a-z0-9]+", " ", filename_lower)
+
+    law_family_hint = (req.law_family_hint or "").strip()
+    profile_match = _detect_document_profile(
+        text=req.text or "",
+        filename=filename_lower,
+        law_family_hint=law_family_hint,
+        jurisdiction_hint=jurisdiction,
+    )
+    if profile_match is not None:
+        logger.info(
+            "Detected law profile %s for session %s (score=%.2f, evidence=%s)",
+            profile_match.law_id,
+            session_id,
+            profile_match.score,
+            ", ".join(profile_match.evidence[:5]),
+        )
+        return profile_match.law_id
+
+    law_family_key = re.sub(r"[^A-Z0-9]+", "_", law_family_hint.upper()).strip("_")
+    if law_family_key:
+        builtin_law_ids = {
+            "HITECH": "HITECH_2009",
+            "GDPR": "GDPR",
+            "PDPL": "PDPL",
+        }
+        if law_family_key == "HIPAA":
+            if _looks_like_hipaa_cfr_164_document(
+                text_lower=text_lower,
+                normalized_filename_lower=normalized_filename_lower,
+                jurisdiction=jurisdiction,
+            ):
+                return "HIPAA_CFR_164"
+            if (
+                re.search(r"\b45\s*c\.?f\.?r\.?\s*(?:§|section)?\s*164\.\d{3}\b", text_lower, re.IGNORECASE)
+                or "privacy rule" in text_lower
+                or "security rule" in text_lower
+                or "subpart c of part 164" in text_lower
+                or "subpart e of part 164" in text_lower
+            ):
+                return "HIPAA_CFR_164"
+            return "HIPAA_1996"
+        if law_family_key in builtin_law_ids:
+            return builtin_law_ids[law_family_key]
+
+        for profile in LAW_PROFILES:
+            if profile.law_family.upper() == law_family_hint.upper():
+                return law_family_key
 
     # Special handling for the KSA Personal Data Protection Law (PDPL).
     if jurisdiction == "KSA" and "personal data protection law" in text_lower:
@@ -1091,6 +1666,23 @@ def _derive_law_id_for_session(session_id: str, req: UploadRequest) -> str:
         return "HITECH_2009"
 
     # HIPAA detection — stable identifier regardless of filename.
+    if _looks_like_hipaa_cfr_164_document(
+        text_lower=text_lower,
+        normalized_filename_lower=normalized_filename_lower,
+        jurisdiction=jurisdiction,
+    ):
+        return "HIPAA_CFR_164"
+
+    if (
+        re.search(r"\b45\s*c\.?f\.?r\.?\s*(?:§|section)?\s*164\.\d{3}\b", text_lower, re.IGNORECASE)
+        or (
+            jurisdiction == "US_HIPAA"
+            and ("privacy rule" in text_lower or "security rule" in text_lower)
+            and "part 164" in text_lower
+        )
+    ):
+        return "HIPAA_CFR_164"
+
     if (
         "health insurance portability" in text_lower
         or "hipaa" in text_lower
@@ -1162,6 +1754,7 @@ def _build_chunks_from_laws(laws) -> list[dict]:
     chunks = []
     for law in laws:
         law_identifier = law_iri(law.country_code, law.law_id)
+        lifecycle_status = law.lifecycle_status or _lifecycle_status_for_law_id(law.law_id)
         for article in law.articles:
             if not article.text or not article.text.strip():
                 logger.warning(
@@ -1177,6 +1770,15 @@ def _build_chunks_from_laws(laws) -> list[dict]:
             if not topics:
                 topics = detect_topics(f"{article_title} {article_text}")
             topic = topics[0] if topics else "DataPrivacy"
+            legal_metadata = classify_legal_metadata(
+                title=article_title,
+                text=article_text,
+                law_hint=law.law_id,
+                jurisdiction_hint=law.country_code,
+                article_number_hint=article.article_number,
+                topic_hint=topic,
+                status_hint=lifecycle_status,
+            )
 
             article_chunks = build_hierarchical_article_chunks(
                 law_iri=law_identifier,
@@ -1185,11 +1787,12 @@ def _build_chunks_from_laws(laws) -> list[dict]:
                 article_text=article_text,
                 topic=topic,
                 jurisdiction=law.country_code,
-                status="Active",
+                status=lifecycle_status,
             )
 
             for candidate in article_chunks:
                 candidate["topics"] = topics
+                candidate["legal_metadata"] = legal_metadata.model_dump(mode="json")
                 if not _is_chunk_complete(candidate):
                     logger.warning(
                         "Skipping chunk %s because required metadata is missing (jurisdiction/topic/status)",
@@ -1264,6 +1867,7 @@ def _index_chunks_into_services(chunks: list[dict], req: UploadRequest) -> tuple
                     "page_number": None,
                     "pageindex_node_id": f"{chunk['law_iri']}#art-{chunk['article_number']}",
                     "source_uri": req.file_path,
+                    **(chunk.get("legal_metadata") or {}),
                 },
             }
             resp = httpx.post(
@@ -1441,6 +2045,58 @@ def health() -> Dict[str, Any]:
     }
 
 
+@app.get("/law-profiles", response_model=List[LawProfileResponse])
+def list_law_profiles() -> List[LawProfileResponse]:
+    """Return all law profiles — built-in first, then user-defined."""
+    builtin_families = {p.law_family for p in _BUILTIN_PROFILES}
+    return [_serialise_profile(p, builtin=p.law_family in builtin_families) for p in LAW_PROFILES]
+
+
+@app.post("/law-profile", response_model=LawProfileResponse, status_code=201)
+def create_law_profile(body: LawProfileRequest) -> LawProfileResponse:
+    """Create a user-defined law profile and persist it to config/law_profiles.json."""
+    builtin_families = {p.law_family for p in _BUILTIN_PROFILES}
+    if body.law_family in builtin_families:
+        raise HTTPException(status_code=409, detail=f"Built-in profile '{body.law_family}' cannot be overwritten.")
+
+    existing = _load_raw_user_profiles()
+    if any(p.get("law_family") == body.law_family for p in existing):
+        raise HTTPException(status_code=409, detail=f"Profile '{body.law_family}' already exists.")
+
+    new_entry = body.model_dump()
+    existing.append(new_entry)
+    _save_raw_user_profiles(existing)
+    reload_profiles()
+
+    new_profile = _profile_from_dict(new_entry)
+    return _serialise_profile(new_profile, builtin=False)
+
+
+@app.delete("/law-profile/{law_family}", status_code=200)
+def delete_law_profile(law_family: str) -> Dict[str, Any]:
+    """Delete a user-defined law profile. Built-in profiles cannot be deleted."""
+    builtin_families = {p.law_family for p in _BUILTIN_PROFILES}
+    if law_family in builtin_families:
+        raise HTTPException(status_code=403, detail=f"Built-in profile '{law_family}' cannot be deleted.")
+
+    existing = _load_raw_user_profiles()
+    updated = [p for p in existing if p.get("law_family") != law_family]
+    if len(updated) == len(existing):
+        raise HTTPException(status_code=404, detail=f"Profile '{law_family}' not found.")
+
+    _save_raw_user_profiles(updated)
+    reload_profiles()
+    return {"deleted": law_family, "active_profiles": len(LAW_PROFILES)}
+
+
+@app.post("/reload-law-profiles")
+def reload_law_profiles_endpoint() -> Dict[str, Any]:
+    """Reload ingestion-service profile state from config/law_profiles.json."""
+
+    reload_profiles()
+    return {"status": "ok", "active_profiles": len(LAW_PROFILES)}
+
+
 @app.post("/upload", response_model=PreviewResponse)
 async def upload(
     file: Optional[UploadFile] = File(
@@ -1451,6 +2107,9 @@ async def upload(
     ),
     jurisdiction_hint: Optional[str] = Form(
         None, description="Optional jurisdiction hint (e.g. 'KSA', 'EU')."
+    ),
+    law_family_hint: Optional[str] = Form(
+        None, description="Optional law family/profile hint (e.g. 'HIPAA', 'HITECH', 'GDPR')."
     ),
     language: Optional[str] = Form(
         None, description="Optional language hint (e.g. 'en', 'ar')."
@@ -1515,6 +2174,7 @@ async def upload(
         index = _load_docs_index()
         index[str(file_path)] = {
             "jurisdiction_hint": jurisdiction_hint,
+            "law_family_hint": law_family_hint,
             "language": language,
             "law_iris": [],
         }
@@ -1526,6 +2186,7 @@ async def upload(
     req = UploadRequest(
         text=final_text,
         jurisdiction_hint=jurisdiction_hint,
+        law_family_hint=law_family_hint,
         language=language,
         file_path=str(file_path) if file_path is not None else None,
     )
@@ -1535,6 +2196,7 @@ async def upload(
         session_id=session_id,
         text=req.text,
         jurisdiction_hint=req.jurisdiction_hint,
+        law_family_hint=req.law_family_hint,
         language=req.language,
         file_path=req.file_path,
     )
@@ -1557,6 +2219,7 @@ def preview(session_id: str) -> PreviewResponse:
         session_id=session_id,
         text=req.text,
         jurisdiction_hint=req.jurisdiction_hint,
+        law_family_hint=req.law_family_hint,
         language=req.language,
         file_path=req.file_path,
     )
@@ -1594,6 +2257,7 @@ def commit(
         jurisdiction_hint=req.jurisdiction_hint,
         law_id=law_id,
     )
+    laws = _annotate_laws_with_document_profile(laws)
     laws = _prepare_extracted_laws_for_ingestion(laws, req.text)
 
     # Superseded IRIs come only from explicit CommitHints — never from text scanning.
@@ -1750,6 +2414,7 @@ def commit_ontology(session_id: str) -> CommitResponse:
         jurisdiction_hint=req.jurisdiction_hint,
         law_id=law_id,
     )
+    laws = _annotate_laws_with_document_profile(laws)
     laws = _prepare_extracted_laws_for_ingestion(laws, req.text)
 
     if laws:
@@ -1821,6 +2486,7 @@ def index_vectors(session_id: str) -> IndexResult:
         jurisdiction_hint=req.jurisdiction_hint,
         law_id=law_id,
     )
+    laws = _annotate_laws_with_document_profile(laws)
     laws = _prepare_extracted_laws_for_ingestion(laws, req.text)
 
     chunks = _build_chunks_from_laws(laws)

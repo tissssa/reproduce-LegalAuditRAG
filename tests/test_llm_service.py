@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
-from services.common import ChunkProvenance, LLMRequest, RAGChunk
+from services.common import ChunkProvenance, LegalMetadata, LLMRequest, RAGChunk
 from services.llm_service import (
     app,
     build_ingestion_repair_prompt,
@@ -174,6 +174,43 @@ def test_build_prompt_requires_explicit_control_contrast() -> None:
     assert "begin with a direct contrast sentence" in prompt
     assert "Name the controlling source first" in prompt
     assert "not controlling for the specific duty" in prompt
+
+
+def test_build_prompt_includes_structured_legal_metadata() -> None:
+    chunk = RAGChunk(
+        id="gdpr-33",
+        text="The controller shall notify the supervisory authority of a personal data breach.",
+        provenance=ChunkProvenance(
+            law_iri="http://example.org/legalauditor#Law_EU_GDPR",
+            article_number="33",
+            legal_metadata=LegalMetadata(
+                canonical_citation="GDPR Article 33",
+                jurisdiction="EU",
+                law_family="GDPR",
+                legal_instrument="General Data Protection Regulation",
+                legal_topic="DataBreach",
+                legal_function="breach_notification_authority",
+                lifecycle_status="Active",
+            ),
+        ),
+    )
+
+    prompt = build_prompt(
+        LLMRequest(
+            user_query="What does GDPR Article 33 require?",
+            topic="DataBreach",
+            jurisdiction="EU",
+            risk=[],
+            context_chunks=[chunk],
+            law_statuses=[],
+        )
+    )
+
+    assert "Citation: GDPR Article 33" in prompt
+    assert "Source IRI: http://example.org/legalauditor#Law_EU_GDPR#art-33" in prompt
+    assert "Law family: GDPR" in prompt
+    assert "Legal function: breach_notification_authority" in prompt
+    assert "Lifecycle status: Active" in prompt
 
 
 def test_ingestion_verify_endpoint_accepts_valid_articles(monkeypatch) -> None:

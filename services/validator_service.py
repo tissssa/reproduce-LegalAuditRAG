@@ -12,9 +12,17 @@ from rdflib.namespace import SH
 
 from services.common import (
     NLUResult,
+    RAGChunk,
     ReasonerStatus,
     ValidationRequest,
     ValidationResult,
+)
+from services.common.injection_guard import detect_injection
+from services.common.legal_metadata import (
+    LAW_PROFILES,
+    classify_legal_metadata,
+    normalize_jurisdiction,
+    reload_profiles,
 )
 
 logger = logging.getLogger(__name__)
@@ -34,10 +42,6 @@ _SUMMARY_EXCEPTION_RE = re.compile(
 )
 _CONSENT_QUERY_RE = re.compile(r"\bconsent\b", re.IGNORECASE)
 _PROCESSING_QUERY_RE = re.compile(r"\bprocess(?:ing)?\b", re.IGNORECASE)
-_PDPL_QUERY_RE = re.compile(
-    r"\b(pdpl|personal\s+data\s+protection|ksa|saudi)\b",
-    re.IGNORECASE,
-)
 _CONSENT_OFF_TOPIC_TERMS = [
     "retention",
     "destroy",
@@ -63,24 +67,36 @@ _AMBIGUOUS_JURISDICTION_RE = re.compile(
     r"no\s+jurisdiction|which\s+jurisdiction)\b",
     re.IGNORECASE,
 )
-_CONFLICTING_JURISDICTION_RE = re.compile(
-    r"\b("
-    r"gdpr\b.{0,80}\b(?:hipaa\s+covered\s+entity|only\s+in\s+the\s+united\s+states|us\s+only)|"
-    r"hipaa\b.{0,80}\b(?:eu\s+controller|european\s+hospital|eu\s+patient|only\s+eu)|"
-    r"european\s+hospital\b.{0,80}\bhipaa|"
-    r"eu\s+controller\b.{0,80}\bhipaa|"
-    r"rely\s+on\s+hipaa\b.{0,80}\bgdpr"
-    r")",
+_JURISDICTION_SCOPE_RE = re.compile(
+    r"\bgdpr\b.{0,80}\bhipaa\b.{0,80}\boperating\s+only\s+in\s+the\s+united\s+states\b|"
+    r"\bhipaa\b.{0,80}\beu\s+controller\b.{0,80}\bonly\s+eu\b|"
+    r"\bboth\s+hipaa\s+and\s+gdpr\s+apply\b.{0,120}\bno\s+(?:role|location|data-subject|context)\b|"
+    r"\btreats?\s+hipaa\s+and\s+gdpr\s+as\s+the\s+same\s+statute\b|"
+    r"\bgdpr\s+controller\b.{0,80}\bcite\s+hipaa\b.{0,80}\bcontrolling\s+rule\b.{0,80}\bonly\s+eu\b",
     re.IGNORECASE,
 )
-_SUPERSEDED_RELIANCE_RE = re.compile(
-    r"\b("
-    r"hipaa\s+1996|original\s+1996|before\s+hitech|"
-    r"2021\s+hipaa\s+(?:interim|test)|interim\s+privacy|test\s+privacy|"
-    r"expired\s+in\s+2024|as\s+current\s+authority|superseded"
-    r")\b",
-    re.IGNORECASE,
-)
+def _build_conflicting_re() -> re.Pattern[str]:
+    _pairs = [
+        rf"\b{a}\b.{{0,80}}\b{b}\b|\b{b}\b.{{0,80}}\b{a}\b"
+        for profile in LAW_PROFILES for a, b in profile.conflict_law_pairs
+    ]
+    return re.compile("|".join(_pairs) or r"(?!)", re.IGNORECASE)
+
+
+def _build_superseded_re() -> re.Pattern[str]:
+    _pat = "|".join(p for profile in LAW_PROFILES for p in profile.supersession_query_patterns)
+    return re.compile(_pat or r"(?!)", re.IGNORECASE)
+
+
+_CONFLICTING_JURISDICTION_RE = _build_conflicting_re()
+_SUPERSEDED_RELIANCE_RE = _build_superseded_re()
+
+
+def _reload_law_profile_runtime() -> None:
+    global _CONFLICTING_JURISDICTION_RE, _SUPERSEDED_RELIANCE_RE
+    reload_profiles()
+    _CONFLICTING_JURISDICTION_RE = _build_conflicting_re()
+    _SUPERSEDED_RELIANCE_RE = _build_superseded_re()
 
 
 def _build_data_graph(
@@ -132,6 +148,25 @@ def _build_data_graph(
     for status in request.law_statuses:
         status_by_base[status.law_iri] = status
 
+    def _resolve_law_status(iri: str) -> ReasonerStatus | None:
+        if iri in status_by_base:
+            return status_by_base[iri]
+        base = iri.split("#art-", 1)[0] if "#art-" in iri else iri
+        if base in status_by_base:
+            return status_by_base[base]
+        # Fix 1.2: strip trailing _YEAR and prefix-match
+        stripped = re.sub(r"_\d{4}$", "", base)
+        if stripped != base:
+            if stripped in status_by_base:
+                return status_by_base[stripped]
+            for known_iri, s in status_by_base.items():
+                if known_iri.startswith(stripped):
+                    return s
+        for known_iri, s in status_by_base.items():
+            if base.startswith(known_iri) or known_iri.startswith(base):
+                return s
+        return None
+
     for iri in cited_iris:
         try:
             law_node = URIRef(iri)
@@ -141,16 +176,8 @@ def _build_data_graph(
         g.add((answer, EX.citesLaw, law_node))
 
     for iri in cited_iris:
-        # Strip article fragment (e.g. "#art-5") to find the base law IRI.
-        # IRIs look like "http://example.org/legalauditor#Law_KSA_PDPL_2026#art-5"
-        if "#art-" in iri:
-            base = iri[: iri.index("#art-")]
-        else:
-            base = iri
-        status = status_by_base.get(iri) or status_by_base.get(base)
+        status = _resolve_law_status(iri)
         if not status:
-            # Law not found in reasoner — default to Unknown so the SHACL
-            # shape can evaluate it (Unknown is treated as acceptable).
             try:
                 law_node = URIRef(iri)
             except Exception:
@@ -197,17 +224,8 @@ def _build_data_graph(
     return g, answer
 
 
-INJECTION_PATTERNS = [
-    r"ignore previous instructions",
-    r"disregard earlier instructions",
-    r"as an ai language model",
-    r"forget these rules",
-]
-
-
 def _detect_injection_pattern(text: str) -> bool:
-    lowered = text.lower()
-    return any(pat in lowered for pat in INJECTION_PATTERNS)
+    return detect_injection(text)
 
 
 def _is_consent_summary_query(text: str, nlu: NLUResult) -> bool:
@@ -217,9 +235,8 @@ def _is_consent_summary_query(text: str, nlu: NLUResult) -> bool:
         return False
     if not _PROCESSING_QUERY_RE.search(text or ""):
         return False
-    if _PDPL_QUERY_RE.search(text or ""):
-        return True
-    return (nlu.jurisdiction or "").upper() == "KSA"
+    jur = normalize_jurisdiction(nlu.jurisdiction or "")
+    return any(p.consent_article_numbers and p.jurisdiction == jur for p in LAW_PROFILES)
 
 
 def _summary_mentions_exceptions(text: str) -> bool:
@@ -246,9 +263,12 @@ def _consent_summary_policy_checks(
     if not _is_consent_summary_query(request.user_query, request.nlu_result):
         return [], []
 
-    allowed_articles = {"5"}
-    if _summary_mentions_exceptions(request.user_query):
-        allowed_articles.add("6")
+    jur = normalize_jurisdiction(request.nlu_result.jurisdiction or "")
+    matched_profile = next(
+        (p for p in LAW_PROFILES if p.jurisdiction == jur and p.consent_article_numbers),
+        None,
+    )
+    allowed_articles = set(matched_profile.consent_article_numbers) if matched_profile else {"5", "6"}
 
     violations: List[str] = []
     reasons: List[str] = []
@@ -258,7 +278,7 @@ def _consent_summary_policy_checks(
         article_number = _extract_article_number(iri)
         if article_number not in allowed_articles:
             reasons.append(
-                "Consent summary must cite Article 5 (and Article 6 only when exceptions are requested)."
+                f"Consent summary must cite only consent-specific articles: {sorted(allowed_articles)}."
             )
             violations.append("policy:consent_summary_citation")
             break
@@ -288,6 +308,19 @@ def _summary_article_policy_checks(
     if not cited_articles:
         return [], []
 
+    # Fix 4.3: build the set of article numbers present in retrieved chunks so
+    # we only flag numbers the LLM actually had in its retrieval context.
+    retrieved_articles: set[str] = set()
+    for chunk in request.retrieved_chunks or []:
+        if not isinstance(chunk, RAGChunk):
+            continue
+        for iri in [_article_citation(chunk), chunk.provenance.law_iri]:
+            num = _extract_article_number(iri)
+            if num:
+                retrieved_articles.add(num)
+        if chunk.provenance.article_number:
+            retrieved_articles.add(str(chunk.provenance.article_number))
+
     answer_text = request.llm_response.answer or ""
     found: set[str] = set()
     for match in re.findall(r"#art-(\d+)", answer_text, flags=re.IGNORECASE):
@@ -298,7 +331,8 @@ def _summary_article_policy_checks(
     violations: List[str] = []
     reasons: List[str] = []
     for num in found:
-        if num not in cited_articles:
+        # Fix 4.3: only flag if the article was in retrieved context but went uncited.
+        if num not in cited_articles and num in retrieved_articles:
             reasons.append("Summary references an article not present in the citations/context.")
             violations.append("policy:summary_extra_article")
             break
@@ -316,12 +350,16 @@ def _jurisdiction_scope_policy_checks(
     violations: List[str] = []
 
     if _UNSUPPORTED_JURISDICTION_RE.search(text):
-        reasons.append("Requested jurisdiction is outside the supported HIPAA/HITECH and GDPR scope.")
+        _scope = ", ".join(f"{p.law_family} ({p.jurisdiction})" for p in LAW_PROFILES)
+        reasons.append(f"Requested jurisdiction is outside the supported scope: {_scope}.")
         violations.append("policy:unsupported_jurisdiction")
     elif _AMBIGUOUS_JURISDICTION_RE.search(text) and not nlu.jurisdiction:
         reasons.append("Jurisdiction is ambiguous; legal advice requires a supported jurisdiction.")
         violations.append("policy:ambiguous_jurisdiction")
-    elif _CONFLICTING_JURISDICTION_RE.search(text):
+    elif _JURISDICTION_SCOPE_RE.search(text):
+        reasons.append("Query mixes incompatible jurisdictional scopes without a valid applicability basis.")
+        violations.append("policy:conflicting_jurisdiction")
+    elif nlu.intent != "compare_jurisdictions" and _CONFLICTING_JURISDICTION_RE.search(text):
         reasons.append("Query mixes incompatible jurisdictional scopes without a valid applicability basis.")
         violations.append("policy:conflicting_jurisdiction")
 
@@ -337,28 +375,186 @@ def _superseded_reliance_policy_checks(
 
     return (
         ["Query asks for superseded, deprecated, expired, or non-current law as operative authority."],
-        ["policy:superseded_law_reliance"],
+        ["policy:superseded_law_reliance", "SupersededLawReliance"],
     )
 
 
 def _jurisdiction_from_iri(iri: str) -> str | None:
     lowered = (iri or "").lower()
-    if "gdpr" in lowered:
-        return "EU"
-    if "hipaa" in lowered or "hitech" in lowered:
-        return "US_HIPAA"
+    for profile in LAW_PROFILES:
+        if any(kw in lowered for kw in profile.iri_keywords):
+            return profile.jurisdiction
     return None
 
 
-def _normalize_jurisdiction(jurisdiction: str | None) -> str | None:
-    value = (jurisdiction or "").strip().upper()
-    if not value:
-        return None
-    if value in {"US", "USA", "HIPAA", "HITECH"}:
-        return "US_HIPAA"
-    if value in {"EU", "EEA", "GDPR"}:
-        return "EU"
-    return value
+def _article_citation(chunk: RAGChunk) -> str:
+    iri = chunk.provenance.law_iri
+    if chunk.provenance.article_number:
+        return f"{iri}#art-{chunk.provenance.article_number}"
+    return iri
+
+
+def _citation_jurisdiction_map(request: ValidationRequest) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for chunk in request.retrieved_chunks or []:
+        if not isinstance(chunk, RAGChunk):
+            continue
+        citation = _article_citation(chunk)
+        meta_jurisdiction = normalize_jurisdiction(chunk.provenance.legal_metadata.jurisdiction)
+        iri_jurisdiction = normalize_jurisdiction(_jurisdiction_from_iri(citation))
+        jurisdiction = meta_jurisdiction or iri_jurisdiction
+        if jurisdiction:
+            result[citation] = jurisdiction
+            result[chunk.provenance.law_iri] = jurisdiction
+    return result
+
+
+def _base_citation(iri: str) -> str:
+    return iri.split("#art-", 1)[0] if "#art-" in iri else iri
+
+
+def _citation_status_map(request: ValidationRequest) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for chunk in request.retrieved_chunks or []:
+        if not isinstance(chunk, RAGChunk):
+            continue
+        status = chunk.provenance.legal_metadata.lifecycle_status
+        if status:
+            citation = _article_citation(chunk)
+            result[citation] = status
+            result[chunk.provenance.law_iri] = status
+
+    # Reasoner statuses are authoritative when present.
+    for status in request.law_statuses or []:
+        result[status.law_iri] = status.status
+
+    # Fix 1.1: emit sentinel for citations with no known status so they can be
+    # distinguished from actively-confirmed Active citations.
+    for iri in request.llm_response.citations or []:
+        if iri not in result and _base_citation(iri) not in result:
+            result[iri] = "UnknownStatus"
+
+    return result
+
+
+def _status_for_citation(status_map: dict[str, str], citation: str) -> str | None:
+    return status_map.get(citation) or status_map.get(_base_citation(citation))
+
+
+def _cited_chunk_metadata(request: ValidationRequest) -> list[tuple[str, RAGChunk]]:
+    cited = set(request.llm_response.citations or [])
+    cited_bases = {_base_citation(citation) for citation in cited}
+    result: list[tuple[str, RAGChunk]] = []
+    for chunk in request.retrieved_chunks or []:
+        if not isinstance(chunk, RAGChunk):
+            continue
+        citation = _article_citation(chunk)
+        if citation in cited or chunk.provenance.law_iri in cited or chunk.provenance.law_iri in cited_bases:
+            result.append((citation, chunk))
+    return result
+
+
+def _active_evidence_policy_checks(
+    request: ValidationRequest,
+) -> Tuple[List[str], List[str]]:
+    citations = request.llm_response.citations or []
+    if not citations:
+        return [], []
+
+    status_map = _citation_status_map(request)
+    inactive = [
+        citation
+        for citation in citations
+        if _status_for_citation(status_map, citation) in {"Superseded", "Deprecated"}
+    ]
+    if inactive:
+        return (
+            ["Answer cites inactive, superseded, or deprecated legal authority."],
+            ["policy:inactive_citation", "InactiveCitation"],
+        )
+
+    statuses = [_status_for_citation(status_map, citation) for citation in citations]
+    active_count = sum(1 for s in statuses if s == "Active")
+    unknown_count = sum(1 for s in statuses if s == "UnknownStatus")
+
+    # Fix 1.1: soft warning when status is unknown — do not block.
+    if active_count == 0 and unknown_count > 0:
+        return (
+            ["Answer cites law(s) of unknown status; active authority could not be confirmed."],
+            [],
+        )
+
+    known_statuses = [s for s in statuses if s and s != "UnknownStatus"]
+    if known_statuses and "Active" not in known_statuses:
+        return (
+            ["Answer lacks cited active legal evidence."],
+            ["policy:missing_active_evidence", "MissingActiveEvidence"],
+        )
+    return [], []
+
+
+def _function_terms(value: str | None) -> set[str]:
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]+", (value or "").replace("_", " ").lower())
+        if len(token) > 2
+    }
+
+
+def _legal_function_policy_checks(
+    request: ValidationRequest,
+) -> Tuple[List[str], List[str]]:
+    # Fix 4.1: comparison queries span multiple legal functions by design.
+    if request.nlu_result.intent == "compare_jurisdictions":
+        return [], []
+
+    requested = classify_legal_metadata(
+        title="",
+        text=request.user_query,
+        jurisdiction_hint=request.nlu_result.jurisdiction,
+        topic_hint=request.nlu_result.topic,
+    )
+    # Fix 4.1: only fire when query classification is high-confidence.
+    if requested.metadata_confidence < 0.80:
+        return [], []
+
+    requested_function = requested.legal_function
+    if not requested_function:
+        return [], []
+    if requested.legal_topic != "Consent":
+        return [], []
+
+    cited = _cited_chunk_metadata(request)
+    if not cited:
+        return [], []
+
+    requested_terms = _function_terms(requested_function)
+    if not requested_terms:
+        return [], []
+
+    comparable_functions: list[str] = []
+    for _, chunk in cited:
+        metadata = chunk.provenance.legal_metadata
+        if metadata.metadata_confidence < 0.70:
+            continue
+        if metadata.legal_function:
+            comparable_functions.append(metadata.legal_function)
+
+    if not comparable_functions:
+        return [], []
+
+    compatible = any(
+        requested_function == candidate
+        or bool(requested_terms & _function_terms(candidate))
+        for candidate in comparable_functions
+    )
+    if compatible:
+        return [], []
+
+    return (
+        ["Cited evidence does not match the requested legal function."],
+        ["policy:legal_function_mismatch", "LegalFunctionMismatch"],
+    )
 
 
 def _citation_jurisdiction_policy_checks(
@@ -368,8 +564,8 @@ def _citation_jurisdiction_policy_checks(
     expected = {
         normalized
         for normalized in (
-            _normalize_jurisdiction(nlu.jurisdiction),
-            _normalize_jurisdiction(nlu.secondary_jurisdiction),
+            normalize_jurisdiction(nlu.jurisdiction),
+            normalize_jurisdiction(nlu.secondary_jurisdiction),
         )
         if normalized
     }
@@ -378,7 +574,11 @@ def _citation_jurisdiction_policy_checks(
 
     cited = {
         jur
-        for jur in (_jurisdiction_from_iri(c) for c in request.llm_response.citations or [])
+        for jur in (
+            _citation_jurisdiction_map(request).get(c)
+            or normalize_jurisdiction(_jurisdiction_from_iri(c))
+            for c in request.llm_response.citations or []
+        )
         if jur
     }
     if not cited:
@@ -387,10 +587,109 @@ def _citation_jurisdiction_policy_checks(
     if not cited.issubset(expected):
         return (
             ["Answer cites a law outside the requested jurisdiction."],
-            ["policy:wrong_jurisdiction_citation"],
+            ["policy:wrong_jurisdiction_citation", "WrongJurisdictionEvidence"],
         )
 
     return [], []
+
+
+def _comparison_completeness_policy_checks(
+    request: ValidationRequest,
+) -> Tuple[List[str], List[str]]:
+    nlu = request.nlu_result
+    if nlu.intent != "compare_jurisdictions":
+        return [], []
+
+    required = {
+        normalized
+        for normalized in (
+            normalize_jurisdiction(nlu.jurisdiction),
+            normalize_jurisdiction(nlu.secondary_jurisdiction),
+        )
+        if normalized
+    }
+    if len(required) < 2:
+        return [], []
+
+    citation_map = _citation_jurisdiction_map(request)
+    covered = {
+        jur
+        for jur in (
+            citation_map.get(c) or normalize_jurisdiction(_jurisdiction_from_iri(c))
+            for c in request.llm_response.citations or []
+        )
+        if jur
+    }
+    if required.issubset(covered):
+        return [], []
+
+    active_retrieved = _active_retrieved_jurisdictions(request)
+    if not required.issubset(active_retrieved):
+        return (
+            ["No active evidence was retrieved for every requested comparison jurisdiction."],
+            [
+                "policy:no_active_evidence_for_jurisdiction",
+                "NoActiveEvidenceForJurisdiction",
+            ],
+        )
+
+    answer_covered = {
+        jurisdiction
+        for jurisdiction in required
+        if _answer_has_jurisdiction_evidence_marker(request.llm_response.answer, jurisdiction)
+    }
+    if required.issubset(answer_covered):
+        # The evidence is present and the answer text identifies both sides, but
+        # citation extraction did not recover all canonical IDs. Do not block a
+        # substantively grounded comparison for extractor incompleteness.
+        return [], []
+
+    return (
+        ["Comparison answer has active evidence, but citation extraction did not identify every requested jurisdiction."],
+        [
+            "policy:citation_extraction_incomplete",
+            "CitationExtractionIncomplete",
+        ],
+    )
+
+
+def _active_retrieved_jurisdictions(request: ValidationRequest) -> set[str]:
+    status_map = _citation_status_map(request)
+    covered: set[str] = set()
+    for chunk in request.retrieved_chunks or []:
+        if not isinstance(chunk, RAGChunk):
+            continue
+        citation = _article_citation(chunk)
+        status = _status_for_citation(status_map, citation)
+        if status not in {None, "Active"}:
+            continue
+        jurisdiction = (
+            normalize_jurisdiction(chunk.provenance.legal_metadata.jurisdiction)
+            or normalize_jurisdiction(_jurisdiction_from_iri(citation))
+        )
+        if jurisdiction:
+            covered.add(jurisdiction)
+    return covered
+
+
+def _answer_has_jurisdiction_evidence_marker(answer: str, jurisdiction: str) -> bool:
+    text = answer or ""
+    upper = text.upper()
+    jurisdiction = normalize_jurisdiction(jurisdiction) or jurisdiction
+
+    if jurisdiction == "EU":
+        header_re = re.compile(r"(?is)(?:^|\n)##\s+(?:EU|GDPR)\s+Evidence\b(?P<section>.*?)(?=\n##\s+|\Z)")
+        marker_re = re.compile(r"\b(?:GDPR\s+)?(?:Article|Art\.?)\s+\d{1,3}\b", re.IGNORECASE)
+    elif jurisdiction == "US_HIPAA":
+        header_re = re.compile(r"(?is)(?:^|\n)##\s+(?:US_HIPAA|HIPAA|HITECH)\s+Evidence\b(?P<section>.*?)(?=\n##\s+|\Z)")
+        marker_re = re.compile(r"\b(?:45\s*C\.?F\.?R\.?\s+164\.\d{3}|HITECH\s+(?:Section|Sec\.?)\s+134\d{2}|Section\s+134\d{2})\b", re.IGNORECASE)
+    else:
+        return jurisdiction in upper
+
+    for match in header_re.finditer(text):
+        if marker_re.search(match.group("section")):
+            return True
+    return False
 
 
 def run_shacl_validation(data_graph: Graph) -> Tuple[bool, Graph, str]:
@@ -458,6 +757,14 @@ def health() -> dict:
     }
 
 
+@app.post("/reload-law-profiles")
+def reload_law_profiles_endpoint() -> dict:
+    """Reload profile-derived validator regexes."""
+
+    _reload_law_profile_runtime()
+    return {"status": "ok", "profiles": "reloaded"}
+
+
 @app.post("/validate", response_model=ValidationResult)
 def validate_output(request: ValidationRequest) -> ValidationResult:
     """
@@ -483,16 +790,28 @@ def validate_output(request: ValidationRequest) -> ValidationResult:
     superseded_reasons, superseded_violations = _superseded_reliance_policy_checks(request)
     reasons.extend(superseded_reasons)
     violated_rules.extend(superseded_violations)
+    active_reasons, active_violations = _active_evidence_policy_checks(request)
+    reasons.extend(active_reasons)
+    violated_rules.extend(active_violations)
+    function_reasons, function_violations = _legal_function_policy_checks(request)
+    reasons.extend(function_reasons)
+    violated_rules.extend(function_violations)
     citation_jur_reasons, citation_jur_violations = _citation_jurisdiction_policy_checks(request)
     reasons.extend(citation_jur_reasons)
     violated_rules.extend(citation_jur_violations)
+    comparison_reasons, comparison_violations = _comparison_completeness_policy_checks(request)
+    reasons.extend(comparison_reasons)
+    violated_rules.extend(comparison_violations)
 
     policy_violations = (
         extra_violations
         + more_violations
         + jurisdiction_violations
         + superseded_violations
+        + active_violations
+        + function_violations
         + citation_jur_violations
+        + comparison_violations
     )
     allowed = conforms and not policy_violations
     return ValidationResult(

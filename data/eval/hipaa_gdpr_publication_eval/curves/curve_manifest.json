@@ -1,0 +1,21 @@
+{
+  "results_dir": "data/eval/hipaa_gdpr_publication_eval/results",
+  "curves_dir": "data/eval/hipaa_gdpr_publication_eval/curves",
+  "generated_curves": [
+    "data/eval/hipaa_gdpr_publication_eval/curves/legal_validity_metrics.png",
+    "data/eval/hipaa_gdpr_publication_eval/curves/citation_accuracy_metrics.png",
+    "data/eval/hipaa_gdpr_publication_eval/curves/accuracy_breakdown_metrics.png",
+    "data/eval/hipaa_gdpr_publication_eval/curves/multi_jurisdiction_metrics.png",
+    "data/eval/hipaa_gdpr_publication_eval/curves/safety_blocking_metrics.png",
+    "data/eval/hipaa_gdpr_publication_eval/curves/block_source_distribution.png",
+    "data/eval/hipaa_gdpr_publication_eval/curves/retrieval_metrics.png",
+    "data/eval/hipaa_gdpr_publication_eval/curves/ablation_comparison.png",
+    "data/eval/hipaa_gdpr_publication_eval/curves/latency_by_stage.png",
+    "data/eval/hipaa_gdpr_publication_eval/curves/runtime_overhead.png"
+  ],
+  "notes": [
+    "Figure titles are omitted so manuscript captions provide the figure titles.",
+    "Latency by stage uses batch_full_run.jsonl stage timings when available; otherwise it falls back to p95 total latency by mode.",
+    "Deprecated-law leakage is calculated from deprecated HIPAA test-rule query IDs in queries_scored_<mode>.csv."
+  ]
+}

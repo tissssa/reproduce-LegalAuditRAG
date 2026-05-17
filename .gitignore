@@ -36,11 +36,24 @@ webapp/build/
 .eslintcache
 
 # Databases and Indices
+data/audit/
 data/graphdb/
 data/qdrant/
 data/docs_index/
 batch_results/
 data/docs/
+!data/source_laws/
+
+# Evaluation runtime outputs
+data/eval/runs/
+data/eval/eval.db
+data/eval/hipaa_gdpr_publication_eval/backups/
+data/eval/hipaa_gdpr_publication_eval/results/*
+!data/eval/hipaa_gdpr_publication_eval/results/final_metrics.csv
+!data/eval/hipaa_gdpr_publication_eval/results/final_metrics.json
+!data/eval/hipaa_gdpr_publication_eval/results/metrics_by_group.csv
+!data/eval/hipaa_gdpr_publication_eval/results/paper_table_*.csv
+
 # Project specifics
 backups/
 monitoring/logs/
@@ -55,6 +68,40 @@ monitoring/logs/
 .env
 .env.local
 .env.*.local
+
+# Local assistant/config state
+.claude/
+CLAUDE.md
+
+# Scratch/planning docs
+ENHANCEMENT_PLAN.md
+FIXATION_PLAN.md
+IMPLEMENTATION_PLAN_V2.md
+tasks.txt
+data/eval/hipaa_gdpr_publication_eval/*PLAN*.md
+data/eval/hipaa_gdpr_publication_eval/IMPLEMENTATION_STEPS.md
+data/eval/hipaa_gdpr_publication_eval/final_validation_checklist.md
+data/eval/hipaa_gdpr_publication_eval/batch_ui_verification.md
+data/eval/hipaa_gdpr_publication_eval/scenario.md
+
+# One-off local helper/debug scripts
+check_ttl.py
+cleanup_vectors.py
+regex_test.py
+reingest.py
+verify_extraction.py
+verify_hierarchy.py
+scripts/generate_json_schemas.py
+scripts/minimal_stack_ingestion_test.py
+scripts/plot_eval_curves.py
+scripts/reset_phase7_state.py
+
+# Superseded root law files; stable source PDFs live in data/source_laws/
+GDPR.txt
+hipaa.txt
+Hippa.pdf
+PDPL.txt
+Personal Data English V2-23April2023- Reviewed-.txt
 
 # Logs
 logs

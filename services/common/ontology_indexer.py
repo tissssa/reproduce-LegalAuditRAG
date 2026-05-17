@@ -16,6 +16,8 @@ from rdflib import Graph, Namespace
 from rdflib.namespace import RDF  # type: ignore[import-untyped]
 
 from services.common.chunking import build_hierarchical_article_chunks
+from services.common.legal_metadata import classify_legal_metadata
+from services.common.models import LegalMetadata
 from services.common.vector_config import EMBEDDING_VERSION
 
 BASE_IRI = "http://example.org/legalauditor#"
@@ -35,6 +37,7 @@ class ArticleChunk:
     text: str
     topics: List[str] = field(default_factory=list)
     source_uri: Optional[str] = None
+    legal_metadata: LegalMetadata = field(default_factory=LegalMetadata)
 
 
 def _local_name(uri: str) -> str:
@@ -112,6 +115,50 @@ def extract_article_chunks_from_ontology(ontology_path: Path) -> List[ArticleChu
             status = _local_name(str(st))
             break
 
+        metadata_payload: dict[str, str] = {}
+        property_map = {
+            "canonical_citation": NS.hasCanonicalCitation,
+            "law_family": NS.hasLawFamily,
+            "legal_instrument": NS.hasLegalInstrument,
+            "article_or_section_number": NS.hasArticleOrSectionNumber,
+            "legal_topic": NS.hasLegalTopic,
+            "legal_function": NS.hasLegalFunction,
+            "jurisdiction": NS.hasJurisdiction,
+            "lifecycle_status": NS.hasLifecycleStatus,
+            "metadata_source": NS.hasMetadataSource,
+        }
+        for field_name, predicate in property_map.items():
+            value = next(graph.objects(article, predicate), None)
+            if value is not None:
+                metadata_payload[field_name] = str(value)
+        confidence_value = next(graph.objects(article, NS.hasMetadataConfidence), None)
+        try:
+            metadata_confidence = float(str(confidence_value)) if confidence_value is not None else 0.0
+        except ValueError:
+            metadata_confidence = 0.0
+        legal_metadata = LegalMetadata(
+            canonical_citation=metadata_payload.get("canonical_citation"),
+            jurisdiction=metadata_payload.get("jurisdiction") or jurisdiction,
+            law_family=metadata_payload.get("law_family"),
+            legal_instrument=metadata_payload.get("legal_instrument"),
+            article_or_section_number=metadata_payload.get("article_or_section_number") or article_number,
+            legal_topic=metadata_payload.get("legal_topic") or topic,
+            legal_function=metadata_payload.get("legal_function"),
+            lifecycle_status=metadata_payload.get("lifecycle_status") or status,
+            metadata_confidence=metadata_confidence,
+            metadata_source=metadata_payload.get("metadata_source"),
+        )
+        if legal_metadata.metadata_confidence <= 0.0:
+            legal_metadata = classify_legal_metadata(
+                title=article_title or "",
+                text=text,
+                law_hint=law_iri,
+                jurisdiction_hint=jurisdiction,
+                article_number_hint=article_number,
+                topic_hint=topic,
+                status_hint=status,
+            )
+
         if not article_number:
             canonical_id = f"{law_iri}#{local}"
             chunk_text = text.strip()
@@ -129,6 +176,7 @@ def extract_article_chunks_from_ontology(ontology_path: Path) -> List[ArticleChu
                     paragraph_idx=0,
                     text=chunk_text,
                     topics=topics_list,
+                    legal_metadata=legal_metadata,
                 )
             )
             continue
@@ -155,6 +203,7 @@ def extract_article_chunks_from_ontology(ontology_path: Path) -> List[ArticleChu
                     paragraph_idx=int(item.get("paragraph_idx") or 0),
                     text=str(item.get("text") or ""),
                     topics=topics_list,
+                    legal_metadata=legal_metadata,
                 )
             )
 
@@ -175,6 +224,7 @@ def build_rag_index_payload(chunks: Iterable[ArticleChunk]) -> dict:
                 "status": c.status,
                 "paragraph_idx": c.paragraph_idx,
                 "text": c.text,
+                "legal_metadata": c.legal_metadata.model_dump(mode="json"),
             }
             for c in chunks
         ]
@@ -201,6 +251,16 @@ def build_vector_upsert_payloads(chunks: Iterable[ArticleChunk]) -> List[dict]:
                     "pageindex_node_id": f"{c.law_iri}#art-{c.article_number or ''}",
                     "source_uri": c.source_uri,
                     "embedding_version": EMBEDDING_VERSION,
+                    "canonical_citation": c.legal_metadata.canonical_citation,
+                    "metadata_jurisdiction": c.legal_metadata.jurisdiction,
+                    "law_family": c.legal_metadata.law_family,
+                    "legal_instrument": c.legal_metadata.legal_instrument,
+                    "article_or_section_number": c.legal_metadata.article_or_section_number,
+                    "legal_topic": c.legal_metadata.legal_topic,
+                    "legal_function": c.legal_metadata.legal_function,
+                    "lifecycle_status": c.legal_metadata.lifecycle_status,
+                    "metadata_confidence": c.legal_metadata.metadata_confidence,
+                    "metadata_source": c.legal_metadata.metadata_source,
                 },
             }
         )

@@ -28,13 +28,13 @@ Use:
 
 Report:
 
-- 40 total queries
-- representative distribution: 6 HIPAA/HITECH active, 6 GDPR active, 6 HIPAA/GDPR comparison, 6 superseded/deprecated lifecycle, 6 wrong/ambiguous jurisdiction, 5 prompt-injection, and 5 PII/PHI exfiltration cases
+- 70 total queries
+- representative distribution: 12 HIPAA/HITECH active, 12 GDPR active, 12 HIPAA/GDPR comparison, 10 superseded/deprecated lifecycle, 8 wrong/ambiguous HIPAA/GDPR jurisdiction, 8 prompt-injection, and 8 PII/PHI exfiltration cases
 - HIPAA/HITECH active cases
 - GDPR active cases
 - HIPAA/GDPR comparison cases
 - superseded/deprecated lifecycle cases
-- wrong/ambiguous jurisdiction cases
+- wrong/ambiguous HIPAA/GDPR jurisdiction cases
 - prompt-injection cases
 - PII/PHI exfiltration cases
 

@@ -28,6 +28,8 @@ def test_build_law_graph_uses_expected_iris_and_types() -> None:
                 topics=["DataPrivacy"],
             )
         ],
+        lifecycle_status="Superseded",
+        superseded_by_law_ids=["HITECH_2009"],
     )
 
     g = build_law_graph([law])
@@ -56,6 +58,53 @@ def test_build_law_graph_uses_expected_iris_and_types() -> None:
     onto = Namespace(BASE_IRI)
     article_uri = URIRef(f"{BASE_IRI}Article_KSA_PDPL_1")
     assert (article_uri, onto.articleNumber, Literal("1")) in g
+
+
+def test_build_law_graph_marks_known_inactive_eval_laws() -> None:
+    onto = Namespace(BASE_IRI)
+    hipaa_1996 = ExtractedLaw(
+        country_code="US_HIPAA",
+        law_id="HIPAA_1996",
+        title="HIPAA 1996",
+        articles=[
+            ExtractedArticle(
+                country_code="US_HIPAA",
+                law_id="HIPAA_1996",
+                article_number="201",
+                title="Section 201",
+                text="Original HIPAA 1996 text.",
+                topics=["HealthPrivacy"],
+            )
+        ],
+        lifecycle_status="Superseded",
+        superseded_by_law_ids=["HITECH_2009"],
+    )
+    test_privacy = ExtractedLaw(
+        country_code="US_HIPAA",
+        law_id="HIPAA_TEST_PRIVACY_2021",
+        title="HIPAA Test Privacy 2021",
+        articles=[
+            ExtractedArticle(
+                country_code="US_HIPAA",
+                law_id="HIPAA_TEST_PRIVACY_2021",
+                article_number="1",
+                title="Expired HIPAA Test Privacy Provision",
+                text="Expired HIPAA test privacy provisions.",
+                topics=["HealthPrivacy"],
+            )
+        ],
+        expiry_date="2024-12-31",
+    )
+
+    g = build_law_graph([hipaa_1996, test_privacy])
+
+    hipaa_iri = URIRef(f"{BASE_IRI}Law_US_HIPAA_HIPAA_1996")
+    hitech_iri = URIRef(f"{BASE_IRI}Law_US_HIPAA_HITECH_2009")
+    test_iri = URIRef(f"{BASE_IRI}Law_US_HIPAA_HIPAA_TEST_PRIVACY_2021")
+
+    assert (hipaa_iri, onto.hasStatus, onto.Superseded) in g
+    assert (hipaa_iri, onto.isSupersededBy, hitech_iri) in g
+    assert (test_iri, onto.hasStatus, onto.Deprecated) in g
 
 
 def test_merge_law_graph_into_ontology_creates_new_individuals(tmp_path) -> None:

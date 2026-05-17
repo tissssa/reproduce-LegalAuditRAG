@@ -48,7 +48,20 @@ def resolve_law_iris_from_query(
             if iri not in law_iris:
                 law_iris.append(iri)
 
-    if "hipaa" in normalized or "health insurance portability" in normalized:
+    if (
+        "45 cfr 164" in normalized
+        or "45 c.f.r. 164" in normalized
+        or "privacy rule" in normalized
+        or "security rule" in normalized
+        or "hipaa" in normalized
+        or "health insurance portability" in normalized
+    ):
+        if juris in {"US_HIPAA", "US", ""}:
+            iri = law_iri("US_HIPAA", "HIPAA_CFR_164")
+            if iri not in law_iris:
+                law_iris.append(iri)
+
+    if "hipaa 1996" in normalized or "original 1996" in normalized or "public law 104" in normalized:
         if juris in {"US_HIPAA", "US", ""}:
             iri = law_iri("US_HIPAA", "HIPAA_1996")
             if iri not in law_iris:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from services.common.ontology_config import (
@@ -40,6 +40,8 @@ class ExtractedLaw:
     articles: List[ExtractedArticle]
     effective_date: Optional[str] = None
     expiry_date: Optional[str] = None
+    lifecycle_status: Optional[str] = None
+    superseded_by_law_ids: List[str] = field(default_factory=list)
 
 
 def detect_jurisdiction(text: str, hint: Optional[str] = None) -> str:

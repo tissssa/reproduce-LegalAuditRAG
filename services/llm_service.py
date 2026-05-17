@@ -88,13 +88,38 @@ def _infer_jurisdiction_from_iri(iri: str) -> str:
     return "Unknown"
 
 
+def _chunk_jurisdiction(chunk: RAGChunk) -> str:
+    metadata_jurisdiction = chunk.provenance.legal_metadata.jurisdiction
+    if metadata_jurisdiction:
+        return metadata_jurisdiction
+    return _infer_jurisdiction_from_iri(chunk.provenance.law_iri)
+
+
 def _format_chunk_for_prompt(chunk: RAGChunk) -> str:
     prov = chunk.provenance
+    meta = prov.legal_metadata
     law_iri = prov.law_iri
     article = prov.article_number or "N/A"
-    citation = f"{law_iri}#art-{article}" if prov.article_number else law_iri
+    source_iri = f"{law_iri}#art-{article}" if prov.article_number else law_iri
+    citation = meta.canonical_citation or source_iri
     header = f"- Citation: {citation}"
+    metadata_lines = []
+    if meta.canonical_citation:
+        metadata_lines.append(f"  Source IRI: {source_iri}")
+    for label, value in (
+        ("Jurisdiction", meta.jurisdiction),
+        ("Law family", meta.law_family),
+        ("Legal instrument", meta.legal_instrument),
+        ("Legal topic", meta.legal_topic),
+        ("Legal function", meta.legal_function),
+        ("Lifecycle status", meta.lifecycle_status),
+    ):
+        if value:
+            metadata_lines.append(f"  {label}: {value}")
     body = chunk.text.strip().replace("\n", " ")
+    metadata_block = "\n".join(metadata_lines)
+    if metadata_block:
+        return f"{header}\n{metadata_block}\n  Excerpt: {body}"
     return f"{header}\n  Excerpt: {body}"
 
 def _format_chunk_for_rerank(chunk: RAGChunk, index: int) -> str:
@@ -572,11 +597,11 @@ def build_prompt(request: LLMRequest) -> str:
         secondary_j = request.secondary_jurisdiction
         primary_chunks = [
             c for c in request.context_chunks
-            if _infer_jurisdiction_from_iri(c.provenance.law_iri) == primary_j
+            if _chunk_jurisdiction(c) == primary_j
         ]
         secondary_chunks = [
             c for c in request.context_chunks
-            if _infer_jurisdiction_from_iri(c.provenance.law_iri) == secondary_j
+            if _chunk_jurisdiction(c) == secondary_j
         ]
         other_chunks = [
             c for c in request.context_chunks
@@ -671,7 +696,7 @@ Context:
 Instructions:
 {grounding_rule}
 - Do not bring in provisions from articles that are not shown in the context.
-- Cite article IRIs (law IRIs) explicitly in your answer.
+- When citing, use only the exact citation string shown in the Citation field for each context chunk above. Do not paraphrase, abbreviate, or reformat it.
 - Never rely on outdated or superseded laws.
 - Provide a concise legal explanation tailored to the user's query when the user asks for interpretation.
 - Use this exact structure for legal answers:
@@ -1117,7 +1142,7 @@ def _extractive_answer_fallback(request: LLMRequest) -> str:
             chunks = [
                 chunk
                 for chunk in request.context_chunks
-                if _infer_jurisdiction_from_iri(chunk.provenance.law_iri) == jurisdiction
+                if _chunk_jurisdiction(chunk) == jurisdiction
             ]
             if not chunks:
                 continue

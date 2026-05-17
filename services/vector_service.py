@@ -14,6 +14,10 @@ import numpy as np
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from services.common.legal_metadata import (
+    normalize_jurisdiction as _profile_normalize_jurisdiction,
+    reload_profiles,
+)
 from services.common.vector_config import (
     EMBEDDING_MODEL_ID,
     EMBEDDING_VERSION,
@@ -53,6 +57,12 @@ METADATA_BOOST_JURISDICTION_MATCH = float(
 METADATA_BOOST_EXACT_PHRASE = float(
     os.getenv("VECTOR_METADATA_BOOST_EXACT_PHRASE", "0.05")
 )
+METADATA_HIGH_CONFIDENCE_THRESHOLD = float(
+    os.getenv("VECTOR_METADATA_HIGH_CONFIDENCE_THRESHOLD", "0.85")
+)
+RETRIEVAL_FALLBACK_JURISDICTION_PENALTY = float(
+    os.getenv("VECTOR_RETRIEVAL_FALLBACK_PENALTY", "0.04")
+)
 RERANK_TOP_K = max(3, int(os.getenv("VECTOR_RERANK_TOP_K", "5")))
 LEXICAL_SCAN_LIMIT = max(50, int(os.getenv("VECTOR_LEXICAL_SCAN_LIMIT", "500")))
 LEXICAL_SCAN_PAGE_SIZE = max(20, int(os.getenv("VECTOR_LEXICAL_SCAN_PAGE_SIZE", "100")))
@@ -89,6 +99,16 @@ class VectorPayload(BaseModel):
     chunk_id: Optional[str] = None
     embedding_model: str = EMBEDDING_MODEL_ID
     embedding_version: str = EMBEDDING_VERSION
+    canonical_citation: Optional[str] = None
+    metadata_jurisdiction: Optional[str] = None
+    law_family: Optional[str] = None
+    legal_instrument: Optional[str] = None
+    article_or_section_number: Optional[str] = None
+    legal_topic: Optional[str] = None
+    legal_function: Optional[str] = None
+    lifecycle_status: Optional[str] = None
+    metadata_confidence: float = 0.0
+    metadata_source: Optional[str] = None
 
 
 class UpsertRequest(BaseModel):
@@ -116,6 +136,9 @@ class SearchFilters(BaseModel):
     topic: Optional[str] = None
     status: Optional[str] = "Active"
     article_number: Optional[str] = None
+    law_family: Optional[str] = None
+    legal_topic: Optional[str] = None
+    legal_function: Optional[str] = None
     embedding_version: Optional[str] = EMBEDDING_VERSION
 
 
@@ -202,8 +225,12 @@ def _query_jurisdiction_mentions(query: str) -> set[str]:
     if any(key in lowered for key in ("gdpr", "eu", "european")):
         result.add("EU")
     if any(key in lowered for key in ("us", "usa", "united states", "hipaa")):
-        result.add("US")
+        result.update({"US", "US_HIPAA"})
     return result
+
+
+def _normalize_jurisdiction(value: Optional[str]) -> Optional[str]:
+    return _profile_normalize_jurisdiction(value)
 
 
 def _topic_tokens(topic: Optional[str]) -> set[str]:
@@ -215,20 +242,30 @@ def _topic_tokens(topic: Optional[str]) -> set[str]:
 
 def _metadata_boost(query: str, payload: VectorPayload) -> float:
     boost = 0.0
+    metadata_confidence_factor = max(0.25, min(float(payload.metadata_confidence or 0.0), 1.0))
     wanted_articles = _extract_article_refs(query)
     if wanted_articles and payload.article_number and str(payload.article_number) in wanted_articles:
         boost += METADATA_BOOST_ARTICLE_MATCH
         if payload.paragraph_idx == 0:
             boost += 0.06
 
-    topic_toks = _topic_tokens(payload.topic)
+    topic_toks = _topic_tokens(payload.legal_topic or payload.topic)
     query_toks = _tokenize(query)
     if topic_toks and query_toks.intersection(topic_toks):
-        boost += METADATA_BOOST_TOPIC_MATCH
+        topic_factor = metadata_confidence_factor if payload.legal_topic else 1.0
+        boost += METADATA_BOOST_TOPIC_MATCH * topic_factor
+    if payload.legal_function:
+        function_toks = _topic_tokens(payload.legal_function)
+        if function_toks and query_toks.intersection(function_toks):
+            boost += METADATA_BOOST_TOPIC_MATCH * 1.5 * metadata_confidence_factor
+    if payload.canonical_citation and payload.canonical_citation.lower() in (query or "").lower():
+        boost += METADATA_BOOST_ARTICLE_MATCH * metadata_confidence_factor
 
     query_juris = _query_jurisdiction_mentions(query)
-    if query_juris and payload.jurisdiction and payload.jurisdiction in query_juris:
-        boost += METADATA_BOOST_JURISDICTION_MATCH
+    payload_jurisdiction = _normalize_jurisdiction(payload.metadata_jurisdiction or payload.jurisdiction)
+    if query_juris and payload_jurisdiction and payload_jurisdiction in query_juris:
+        jurisdiction_factor = metadata_confidence_factor if payload.metadata_jurisdiction and not payload.jurisdiction else 1.0
+        boost += METADATA_BOOST_JURISDICTION_MATCH * jurisdiction_factor
 
     text_lower = (payload.text or "").lower()
     for match in _QUOTED_PHRASE_RE.finditer(query or ""):
@@ -442,17 +479,59 @@ def _cross_encoder_scores(query: str, docs: List[str]) -> List[float]:
 
 
 def _payload_matches_filters(payload: VectorPayload, filters: SearchFilters) -> bool:
+    if filters.status:
+        effective_status = payload.status if payload.status else payload.lifecycle_status
+        if effective_status and effective_status != filters.status:
+            return False
     if filters.law_iris and payload.law_iri not in set(filters.law_iris):
         return False
-    if filters.jurisdiction and payload.jurisdiction and payload.jurisdiction != filters.jurisdiction:
-        return False
-    if filters.topic:
-        if payload.topics:
-            if filters.topic not in payload.topics:
-                return False
-        elif payload.topic and payload.topic != filters.topic:
+    if filters.jurisdiction:
+        expected_jurisdiction = _normalize_jurisdiction(filters.jurisdiction)
+        primary_jurisdiction = _normalize_jurisdiction(payload.jurisdiction)
+        metadata_jurisdiction = _normalize_jurisdiction(payload.metadata_jurisdiction)
+        metadata_is_authoritative = payload.metadata_confidence >= METADATA_HIGH_CONFIDENCE_THRESHOLD
+        if primary_jurisdiction and primary_jurisdiction != expected_jurisdiction:
             return False
-    if filters.status and payload.status and payload.status != filters.status:
+        if (
+            not primary_jurisdiction
+            and metadata_jurisdiction
+            and metadata_is_authoritative
+            and metadata_jurisdiction != expected_jurisdiction
+        ):
+            return False
+    if filters.topic:
+        metadata_is_authoritative = payload.metadata_confidence >= METADATA_HIGH_CONFIDENCE_THRESHOLD
+        metadata_topic_matches = (
+            bool(payload.legal_topic)
+            and metadata_is_authoritative
+            and payload.legal_topic == filters.topic
+        )
+        if payload.topics:
+            if filters.topic not in payload.topics and not metadata_topic_matches:
+                return False
+        elif payload.topic and payload.topic != filters.topic and not metadata_topic_matches:
+            return False
+    metadata_is_authoritative = payload.metadata_confidence >= METADATA_HIGH_CONFIDENCE_THRESHOLD
+    if (
+        filters.legal_topic
+        and payload.legal_topic
+        and metadata_is_authoritative
+        and payload.legal_topic != filters.legal_topic
+    ):
+        return False
+    if (
+        filters.legal_function
+        and payload.legal_function
+        and metadata_is_authoritative
+        and payload.legal_function != filters.legal_function
+    ):
+        return False
+    if (
+        filters.law_family
+        and payload.law_family
+        and metadata_is_authoritative
+        and payload.law_family != filters.law_family
+    ):
         return False
     if filters.article_number and payload.article_number and payload.article_number != filters.article_number:
         return False
@@ -482,6 +561,9 @@ class HybridCorpusIndex:
                     payload.article_title or "",
                     normalized_text,
                     payload.topic or "",
+                    payload.legal_topic or "",
+                    payload.legal_function or "",
+                    payload.canonical_citation or "",
                 )
                 if part
             )
@@ -639,8 +721,30 @@ class InMemoryVectorStore:
         if self._vectors.size == 0:
             return []
 
+        hits = self._raw_search(query, filters, top_k)
+        if filters.jurisdiction and len(hits) < max(1, top_k // 2):
+            fallback_filters = filters.model_copy(update={"jurisdiction": None})
+            fallback_hits = self._raw_search(query, fallback_filters, top_k)
+            primary_ids = {h.id for h in hits}
+            extra = [
+                SearchHit(
+                    id=h.id,
+                    score=max(0.0, h.score - RETRIEVAL_FALLBACK_JURISDICTION_PENALTY),
+                    payload=h.payload,
+                )
+                for h in fallback_hits
+                if h.id not in primary_ids
+            ]
+            combined = hits + extra
+            combined.sort(key=lambda h: h.score, reverse=True)
+            hits = combined[:top_k]
+        return hits
+
+    def _raw_search(self, query: str, filters: SearchFilters, top_k: int) -> List[SearchHit]:
+        if self._vectors.size == 0:
+            return []
+
         q_vec = _embed_query(query).reshape(1, -1)
-        # Cosine similarity via dot product (vectors are normalized in _embed_text).
         scores = (self._vectors @ q_vec.T).ravel()
 
         dense_candidates: List[tuple[str, float, VectorPayload, str]] = []
@@ -794,6 +898,26 @@ class QdrantVectorStore:
         )
 
     def search(self, query: str, filters: SearchFilters, top_k: int) -> List[SearchHit]:
+        hits = self._raw_search(query, filters, top_k)
+        if filters.jurisdiction and len(hits) < max(1, top_k // 2):
+            fallback_filters = filters.model_copy(update={"jurisdiction": None})
+            fallback_hits = self._raw_search(query, fallback_filters, top_k)
+            primary_ids = {h.id for h in hits}
+            extra = [
+                SearchHit(
+                    id=h.id,
+                    score=max(0.0, h.score - RETRIEVAL_FALLBACK_JURISDICTION_PENALTY),
+                    payload=h.payload,
+                )
+                for h in fallback_hits
+                if h.id not in primary_ids
+            ]
+            combined = hits + extra
+            combined.sort(key=lambda h: h.score, reverse=True)
+            hits = combined[:top_k]
+        return hits
+
+    def _raw_search(self, query: str, filters: SearchFilters, top_k: int) -> List[SearchHit]:
         if not query.strip():
             return []
 
@@ -810,13 +934,10 @@ class QdrantVectorStore:
                     "match": {"any": filters.law_iris},
                 }
             )
-        if filters.jurisdiction:
-            must.append(
-                {
-                    "key": "jurisdiction",
-                    "match": {"value": filters.jurisdiction},
-                }
-            )
+        # Jurisdiction and status are applied client-side by
+        # _payload_matches_filters(). Keeping them out of the server-side Qdrant
+        # filter preserves metadata-confidence behavior and lifecycle_status
+        # fallback for payloads whose primary fields are missing or stale.
         if filters.topic:
             must.append(
                 {
@@ -824,13 +945,6 @@ class QdrantVectorStore:
                         {"key": "topic", "match": {"value": filters.topic}},
                         {"key": "topics", "match": {"any": [filters.topic]}},
                     ]
-                }
-            )
-        if filters.status:
-            must.append(
-                {
-                    "key": "status",
-                    "match": {"value": filters.status},
                 }
             )
         if filters.article_number:
@@ -851,16 +965,18 @@ class QdrantVectorStore:
         qfilter: Optional[Dict[str, Any]] = {"must": must} if must else None
 
         candidate_limit = max(STAGE1_LIMIT, top_k)
-        payload: Dict[str, Any] = {
+        if filters.jurisdiction or filters.status:
+            candidate_limit = max(candidate_limit, top_k * 5)
+        body: Dict[str, Any] = {
             "vector": vec.tolist(),
             "limit": candidate_limit,
             "with_payload": True,
         }
         if qfilter:
-            payload["filter"] = qfilter
+            body["filter"] = qfilter
 
         url = f"{self._base_url}/collections/{self._collection}/points/search"
-        resp = httpx.post(url, json=payload, timeout=30.0)
+        resp = httpx.post(url, json=body, timeout=30.0)
         resp.raise_for_status()
         data = resp.json()
         results = data.get("result", []) or data.get("points", [])
@@ -1006,6 +1122,8 @@ class QdrantVectorStore:
 
 def _build_vector_store() -> Any:
     backend = os.getenv("VECTOR_BACKEND", "qdrant").strip().lower()
+    if backend in {"memory", "inmemory", "test"}:
+        return InMemoryVectorStore()
     if backend != "qdrant":
         raise RuntimeError(
             "VECTOR_BACKEND must be set to 'qdrant' for production-grade retrieval."
@@ -1047,6 +1165,14 @@ def health() -> Dict[str, Any]:
         "cross_encoder_enabled": CROSS_ENCODER_ENABLED,
         "cross_encoder_model": CROSS_ENCODER_MODEL_ID,
     }
+
+
+@app.post("/reload-law-profiles")
+def reload_law_profiles_endpoint() -> Dict[str, Any]:
+    """Reload dynamic law-profile aliases used by retrieval normalization."""
+
+    reload_profiles()
+    return {"status": "ok", "profiles": "reloaded"}
 
 
 @app.post("/upsert", response_model=UpsertResponse)

@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import shutil
+from pathlib import Path
+
+import pytest
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
 
 from services import ingestion_service
 from services.common.ingestion_extraction import ExtractedArticle, ExtractedLaw
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ontology_file(monkeypatch, tmp_path: Path) -> None:
+    ontology_copy = tmp_path / "LegalRuleOntology.ttl"
+    shutil.copy2(Path("LegalRuleOntology.ttl"), ontology_copy)
+    monkeypatch.setenv("ONTOLOGY_FILE", str(ontology_copy))
 
 
 def test_health_endpoint_reports_ingestion_flow() -> None:
@@ -116,6 +127,150 @@ def test_derive_law_id_prefers_hitech_before_generic_hipaa() -> None:
     assert ingestion_service._derive_law_id_for_session("s1", req) == "HITECH_2009"
 
 
+def test_derive_law_id_uses_explicit_law_family_hint_for_hitech() -> None:
+    req = ingestion_service.UploadRequest(
+        text="This document amends HIPAA privacy and security provisions.",
+        jurisdiction_hint="US_HIPAA",
+        law_family_hint="HITECH",
+        language="en",
+        file_path="/app/data/docs/US_HIPAA_hipaa2009.txt",
+    )
+
+    assert ingestion_service._derive_law_id_for_session("s1", req) == "HITECH_2009"
+
+
+def test_derive_law_id_keeps_hitech_hint_despite_cfr_cross_references() -> None:
+    req = ingestion_service.UploadRequest(
+        text=(
+            "H.R.1—145 (4) DISCLOSE.—The terms disclose and disclosure have the "
+            "meaning given the term disclosure in section 160.103 of title 45, "
+            "Code of Federal Regulations. (5) ELECTRONIC HEALTH RECORD.—The term "
+            "electronic health record means an electronic record of health-related "
+            "information on an individual. References include section 164.502(b)."
+        ),
+        jurisdiction_hint="US_HIPAA",
+        law_family_hint="HITECH",
+        language="en",
+        file_path="/app/data/docs/US_HIPAA_hipaa2009_20260516T211543Z.txt",
+    )
+
+    assert ingestion_service._derive_law_id_for_session("s1", req) == "HITECH_2009"
+
+
+def test_derive_law_id_routes_custom_profile_without_code_change() -> None:
+    profile = ingestion_service._profile_from_dict(
+        {
+            "law_family": "TESTLAW",
+            "jurisdiction": "TEST_JURIS",
+            "legal_instrument": "Test Data Protection Act",
+            "citation_patterns": [r"\bTDPA\s+Section\s+(\d+)\b"],
+            "query_label_aliases": ["TDPA", "Test Data Protection Act"],
+            "jurisdiction_aliases": ["TEST_JURIS"],
+            "document_law_id": "TESTLAW_2026",
+            "document_strong_patterns": [r"Test Data Protection Act"],
+            "document_allowed_article_patterns": [r"^\d+$"],
+            "default_lifecycle_status": "Active",
+        }
+    )
+    ingestion_service.LAW_PROFILES.append(profile)
+    try:
+        req = ingestion_service.UploadRequest(
+            text="Test Data Protection Act. TDPA Section 12 requires safeguards.",
+            jurisdiction_hint="TEST_JURIS",
+            language="en",
+            file_path="/app/data/docs/test_data_protection_act.txt",
+        )
+
+        assert ingestion_service._derive_law_id_for_session("s1", req) == "TESTLAW_2026"
+
+        law = ExtractedLaw(
+            country_code="TEST_JURIS",
+            law_id="TESTLAW_2026",
+            title="Test Data Protection Act",
+            articles=[
+                ExtractedArticle("TEST_JURIS", "TESTLAW_2026", "12", "TDPA Section 12", "Valid.", []),
+                ExtractedArticle("TEST_JURIS", "TESTLAW_2026", "x", "TDPA Section x", "Invalid.", []),
+            ],
+        )
+        filtered = ingestion_service._filter_articles_for_ingestion_scope([law])
+        assert [article.article_number for article in filtered[0].articles] == ["12"]
+    finally:
+        ingestion_service.LAW_PROFILES.remove(profile)
+
+
+def test_derive_law_id_uses_hipaa_cfr_id_for_active_part_164_source() -> None:
+    req = ingestion_service.UploadRequest(
+        text="45 CFR 164.312 Technical safeguards are part of the HIPAA Security Rule.",
+        jurisdiction_hint="US_HIPAA",
+        law_family_hint="HIPAA",
+        language="en",
+        file_path="/app/data/docs/US_HIPAA_hipaa_security_rule_164.txt",
+    )
+
+    assert ingestion_service._derive_law_id_for_session("s1", req) == "HIPAA_CFR_164"
+
+
+def test_derive_law_id_uses_hipaa_cfr_id_for_cfr_164_content() -> None:
+    req = ingestion_service.UploadRequest(
+        text="HIPAA Administrative Simplification Regulation Text. 45 CFR 164.312 Technical safeguards.",
+        jurisdiction_hint="US_HIPAA",
+        law_family_hint="HIPAA",
+        language="en",
+        file_path="/app/data/docs/US_HIPAA_hipaa_cfr_164_2013.txt",
+    )
+
+    assert ingestion_service._derive_law_id_for_session("s1", req) == "HIPAA_CFR_164"
+
+
+def test_derive_law_id_uses_content_over_misleading_hipaa_cfr_filename() -> None:
+    req = ingestion_service.UploadRequest(
+        text=(
+            "PUBLIC LAW 104-191-AUG. 21, 1996\n"
+            "Health Insurance Portability and Accountability Act of 1996\n"
+            "104th Congress\n"
+            "SEC. 101. Improved portability through limitation on preexisting condition exclusions."
+        ),
+        jurisdiction_hint="US_HIPAA",
+        law_family_hint="HIPAA",
+        language="en",
+        file_path="/app/data/docs/US_HIPAA_hipaa_cfr_164_2013.txt",
+    )
+
+    assert ingestion_service._derive_law_id_for_session("s1", req) == "HIPAA_1996"
+
+
+def test_derive_law_id_uses_content_over_misleading_hipaa_1996_filename() -> None:
+    req = ingestion_service.UploadRequest(
+        text=(
+            "45 CFR PART 164 SECURITY AND PRIVACY\n"
+            "Subpart C-Security Standards for the Protection of Electronic Protected Health Information\n"
+            "§ 164.308 Administrative safeguards. § 164.312 Technical safeguards."
+        ),
+        jurisdiction_hint="US_HIPAA",
+        law_family_hint="HIPAA",
+        language="en",
+        file_path="/app/data/docs/US_HIPAA_Hipaa_1996.txt",
+    )
+
+    assert ingestion_service._derive_law_id_for_session("s1", req) == "HIPAA_CFR_164"
+
+
+def test_derive_law_id_uses_hipaa_cfr_id_for_part_164_headings() -> None:
+    req = ingestion_service.UploadRequest(
+        text=(
+            "PART 164-SECURITY AND PRIVACY\n"
+            "Subpart C-Security Standards for the Protection of Electronic Protected Health Information\n"
+            "§ 164.308 Administrative safeguards."
+        ),
+        jurisdiction_hint="US_HIPAA",
+        law_family_hint="HIPAA",
+        language="en",
+        file_path="/app/data/docs/US_HIPAA_hipaa_cfr_2013.txt",
+    )
+
+    assert ingestion_service._derive_law_id_for_session("s1", req) == "HIPAA_CFR_164"
+
+
 def test_derive_law_id_keeps_hipaa_1996_for_original_hipaa() -> None:
     req = ingestion_service.UploadRequest(
         text="Health Insurance Portability and Accountability Act of 1996.",
@@ -125,6 +280,37 @@ def test_derive_law_id_keeps_hipaa_1996_for_original_hipaa() -> None:
     )
 
     assert ingestion_service._derive_law_id_for_session("s1", req) == "HIPAA_1996"
+
+
+def test_filter_drops_public_law_sections_from_hipaa_cfr_profile() -> None:
+    law = ExtractedLaw(
+        country_code="US_HIPAA",
+        law_id="HIPAA_CFR_164",
+        title="HIPAA CFR",
+        articles=[
+            ExtractedArticle(
+                country_code="US_HIPAA",
+                law_id="HIPAA_CFR_164",
+                article_number="101",
+                title="SEC. 101. Public law section",
+                text="Public law portability text.",
+                topics=[],
+            ),
+            ExtractedArticle(
+                country_code="US_HIPAA",
+                law_id="HIPAA_CFR_164",
+                article_number="164.308",
+                title="§ 164.308 Administrative safeguards",
+                text="Administrative safeguards text.",
+                topics=[],
+            ),
+        ],
+    )
+
+    filtered = ingestion_service._filter_articles_for_ingestion_scope([law])
+
+    assert len(filtered) == 1
+    assert [article.article_number for article in filtered[0].articles] == ["164.308"]
 
 
 def test_derive_law_id_normalizes_hippa_filename_when_text_is_unreadable() -> None:
@@ -995,3 +1181,65 @@ def test_is_chunk_complete_enforces_required_fields() -> None:
 
     chunk["topic"] = "DataPrivacy"
     assert ingestion_service._is_chunk_complete(chunk) is True
+
+
+def test_build_chunks_from_laws_attaches_legal_metadata() -> None:
+    law = ExtractedLaw(
+        country_code="EU",
+        law_id="GDPR",
+        title="General Data Protection Regulation",
+        articles=[
+            ExtractedArticle(
+                country_code="EU",
+                law_id="GDPR",
+                article_number="33",
+                title="Article 33 - Notification of a personal data breach",
+                text="The controller shall notify the supervisory authority of a personal data breach.",
+                topics=["DataBreach"],
+            )
+        ],
+    )
+
+    chunks = ingestion_service._build_chunks_from_laws([law])
+
+    assert chunks
+    metadata = chunks[0]["legal_metadata"]
+    assert metadata["canonical_citation"] == "GDPR Article 33"
+    assert metadata["jurisdiction"] == "EU"
+    assert metadata["law_family"] == "GDPR"
+    assert metadata["legal_function"] == "breach_notification_authority"
+
+
+def test_build_chunks_from_laws_marks_hipaa_1996_superseded() -> None:
+    law = ExtractedLaw(
+        country_code="US_HIPAA",
+        law_id="HIPAA_1996",
+        title="HIPAA 1996",
+        articles=[
+            ExtractedArticle(
+                country_code="US_HIPAA",
+                law_id="HIPAA_1996",
+                article_number="101",
+                title="SEC. 101. Original portability rule",
+                text="Original public-law portability requirements.",
+                topics=["HealthPrivacy"],
+            )
+        ],
+    )
+
+    chunks = ingestion_service._build_chunks_from_laws([law])
+
+    assert chunks
+    assert chunks[0]["status"] == "Superseded"
+    assert chunks[0]["legal_metadata"]["lifecycle_status"] == "Superseded"
+    assert chunks[0]["legal_metadata"]["canonical_citation"] == "HIPAA Public Law Section 101"
+
+
+def test_law_profile_response_exposes_builtin_aliases() -> None:
+    response = ingestion_service._serialise_profile(
+        ingestion_service.LAW_PROFILES[0],
+        builtin=True,
+    )
+
+    assert response.builtin is True
+    assert response.is_builtin is True

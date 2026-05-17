@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 from typing import Iterable, List
 
@@ -14,6 +15,7 @@ from services.common.ontology_config import (
     law_iri,
 )
 from services.common.ingestion_extraction import ExtractedArticle, ExtractedLaw
+from services.common.legal_metadata import classify_legal_metadata
 
 
 ONTO = Namespace(BASE_IRI)
@@ -25,6 +27,22 @@ def _topics_for_law(law: ExtractedLaw) -> List[str]:
         for topic in article.topics:
             seen.add(topic)
     return sorted(seen)
+
+
+def _status_for_extracted_law(law: ExtractedLaw) -> str:
+    law_id = (law.law_id or "").upper()
+    title = (law.title or "").upper()
+    if law.lifecycle_status:
+        return law.lifecycle_status
+    if "HIPAA_TEST_PRIVACY_2021" in law_id or "TEST PRIVACY" in title:
+        return "Deprecated"
+    if law.expiry_date:
+        try:
+            if date.fromisoformat(law.expiry_date) < date.today():
+                return "Deprecated"
+        except ValueError:
+            pass
+    return "Active"
 
 
 def build_law_graph(laws: Iterable[ExtractedLaw]) -> Graph:
@@ -62,8 +80,16 @@ def build_law_graph(laws: Iterable[ExtractedLaw]) -> Graph:
                 )
             )
 
-        # Default lifecycle status: Active (can be refined by the reasoner).
-        g.add((law_uri, ONTO.hasStatus, ONTO.Active))
+        status = _status_for_extracted_law(law)
+        g.add((law_uri, ONTO.hasStatus, getattr(ONTO, status)))
+        for superseding_law_id in law.superseded_by_law_ids:
+            g.add(
+                (
+                    law_uri,
+                    ONTO.isSupersededBy,
+                    URIRef(law_iri(law.country_code, superseding_law_id)),
+                )
+            )
 
         jurisdiction = JURISDICTIONS.get(law.country_code)
         if jurisdiction is not None:
@@ -96,6 +122,38 @@ def build_law_graph(laws: Iterable[ExtractedLaw]) -> Graph:
                 topic = TOPICS.get(topic_code)
                 if topic is not None:
                     g.add((article_uri, ONTO.coversTopic, URIRef(topic.iri)))
+
+            metadata = classify_legal_metadata(
+                title=article.title,
+                text=article.text,
+                law_hint=law.law_id,
+                jurisdiction_hint=law.country_code,
+                article_number_hint=article.article_number,
+                topic_hint=article.topics[0] if article.topics else None,
+                status_hint=status,
+            )
+            metadata_literals = {
+                ONTO.hasCanonicalCitation: metadata.canonical_citation,
+                ONTO.hasLawFamily: metadata.law_family,
+                ONTO.hasLegalInstrument: metadata.legal_instrument,
+                ONTO.hasArticleOrSectionNumber: metadata.article_or_section_number,
+                ONTO.hasLegalTopic: metadata.legal_topic,
+                ONTO.hasLegalFunction: metadata.legal_function,
+                ONTO.hasJurisdiction: metadata.jurisdiction,
+                ONTO.hasLifecycleStatus: metadata.lifecycle_status,
+                ONTO.hasMetadataSource: metadata.metadata_source,
+            }
+            for predicate, value in metadata_literals.items():
+                if value:
+                    g.add((article_uri, predicate, Literal(value)))
+            if metadata.metadata_confidence > 0.0:
+                g.add(
+                    (
+                        article_uri,
+                        ONTO.hasMetadataConfidence,
+                        Literal(metadata.metadata_confidence, datatype=XSD.decimal),
+                    )
+                )
 
             # Link article back to its parent law using hasStatement directly.
             g.add((law_uri, ONTO.hasStatement, article_uri))

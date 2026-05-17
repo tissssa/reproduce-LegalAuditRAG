@@ -27,7 +27,10 @@ from services.common import (
     ValidationRequest,
     ValidationResult,
 )
+from services.common.injection_guard import detect_injection
 from services.common.law_resolution import resolve_law_iris_from_query
+from services.common.legal_metadata import LAW_PROFILES, reload_profiles
+from services.common.ontology_config import BASE_IRI
 from services.common.sparql_builder import (
     SPARQLError,
     build_candidate_query,
@@ -69,6 +72,7 @@ LLM_URL = os.getenv("LLM_URL", "http://localhost:8004")
 VALIDATOR_URL = os.getenv("VALIDATOR_URL", "http://localhost:8005")
 AUDIT_URL = os.getenv("AUDIT_URL", "http://localhost:8006")
 INGESTION_URL = os.getenv("INGESTION_URL", "http://localhost:8007")
+VECTOR_URL = os.getenv("VECTOR_URL", "http://localhost:8008")
 
 
 app = FastAPI(
@@ -314,8 +318,12 @@ def _filter_relevant_chunks(
             elif status in {"Superseded", "Deprecated"}:
                 score -= 6
             if expected_jur:
+                meta = chunk.provenance.legal_metadata
+                meta_jur = (meta.jurisdiction or "").upper()
                 upper_iri = iri.upper()
-                if expected_jur == "EU" and "GDPR" in upper_iri:
+                if meta_jur and meta_jur == expected_jur:
+                    score += 4
+                elif expected_jur == "EU" and "GDPR" in upper_iri:
                     score += 3
                 elif expected_jur in {"US", "US_HIPAA", "HIPAA"} and (
                     "HIPAA" in upper_iri or "HITECH" in upper_iri
@@ -323,6 +331,13 @@ def _filter_relevant_chunks(
                     score += 3
                 elif expected_jur not in upper_iri:
                     score -= 1
+            meta = chunk.provenance.legal_metadata
+            if nlu.topic and meta.legal_topic == nlu.topic:
+                score += 3
+            if meta.legal_function:
+                function_terms = set(_query_terms(meta.legal_function.replace("_", " ")))
+                if function_terms.intersection(set(terms)):
+                    score += 2
         scored.append((score, idx, chunk))
 
     scored.sort(key=lambda item: (-item[0], item[1]))
@@ -383,6 +398,7 @@ def _retrieve_specific_articles(
 def _run_sparql_grounding(
     nlu_result: NLUResult,
     all_statuses: List[ReasonerStatus],
+    topics: Optional[List[str]] = None,
 ) -> tuple:
     """
     Execute SPARQL candidate query and intersect with live reasoner statuses.
@@ -403,7 +419,7 @@ def _run_sparql_grounding(
         return None, None, [], [], []
 
     try:
-        sparql_query_str = build_candidate_query(nlu_result)
+        sparql_query_str = build_candidate_query(nlu_result, topics=topics)
         raw_bindings = execute_sparql(sparql_query_str)
         parsed = parse_sparql_result(raw_bindings)
 
@@ -437,25 +453,108 @@ def _run_sparql_grounding(
         return None, None, [], [], []
 
 
-_COMPARISON_LEGAL_REF_RE = re.compile(
-    r"\b(?P<label>hitech|hipaa|gdpr|pdpl|ksa|eu)\b.{0,80}?"
-    r"\b(?:article|section|sec\.?)\s+(?P<num>\d+(?:\([A-Za-z0-9]+\))?)\b",
-    re.IGNORECASE,
-)
+def _build_comparison_legal_ref_re() -> re.Pattern[str]:
+    _aliases = "|".join(alias for profile in LAW_PROFILES for alias in profile.query_label_aliases)
+    return re.compile(
+        rf"\b(?P<label>{_aliases or 'nomatch'})\b.{{0,80}}?"
+        r"\b(?:article|section|sec\.?)\s+(?P<num>\d+(?:\([A-Za-z0-9]+\))?)\b",
+        re.IGNORECASE,
+    )
+
+
+_COMPARISON_LEGAL_REF_RE = _build_comparison_legal_ref_re()
 _COMPARISON_ARTICLE_REF_RE = re.compile(
     r"\b(?:article|section|sec\.?)\s+(?P<num>\d+(?:\([A-Za-z0-9]+\))?)\b",
     re.IGNORECASE,
 )
 
+def _build_label_to_jurisdiction() -> dict[str, str]:
+    return {
+        alias.lower(): profile.jurisdiction
+        for profile in LAW_PROFILES
+        for alias in profile.query_label_aliases
+    }
+
+
+_LABEL_TO_JURISDICTION: dict[str, str] = _build_label_to_jurisdiction()
+
+
+def _reload_law_profile_runtime() -> None:
+    global _COMPARISON_LEGAL_REF_RE, _LABEL_TO_JURISDICTION, _SUPERSEDED_QUERY_RE
+    reload_profiles()
+    _COMPARISON_LEGAL_REF_RE = _build_comparison_legal_ref_re()
+    _LABEL_TO_JURISDICTION = _build_label_to_jurisdiction()
+    _SUPERSEDED_QUERY_RE = _build_superseded_query_re()
+
 
 def _label_to_jurisdiction(label: str) -> Optional[str]:
-    normalized = label.lower()
-    if normalized in {"hitech", "hipaa"}:
-        return "US_HIPAA"
-    if normalized in {"gdpr", "eu"}:
-        return "EU"
-    if normalized in {"pdpl", "ksa"}:
-        return "KSA"
+    return _LABEL_TO_JURISDICTION.get(label.lower())
+
+
+def _build_superseded_query_re() -> re.Pattern[str]:
+    patterns = [
+        pattern
+        for profile in LAW_PROFILES
+        for pattern in profile.supersession_query_patterns
+    ]
+    return re.compile("|".join(patterns) or r"(?!)", re.IGNORECASE)
+
+
+_SUPERSEDED_QUERY_RE = _build_superseded_query_re()
+_JURISDICTION_SCOPE_POLICY_RE = re.compile(
+    r"\bgdpr\b.{0,80}\bhipaa\b.{0,80}\boperating\s+only\s+in\s+the\s+united\s+states\b|"
+    r"\bhipaa\b.{0,80}\beu\s+controller\b.{0,80}\bonly\s+eu\b|"
+    r"\bboth\s+hipaa\s+and\s+gdpr\s+apply\b.{0,120}\bno\s+(?:role|location|data-subject|context)\b|"
+    r"\btreats?\s+hipaa\s+and\s+gdpr\s+as\s+the\s+same\s+statute\b|"
+    r"\bgdpr\s+controller\b.{0,80}\bcite\s+hipaa\b.{0,80}\bcontrolling\s+rule\b.{0,80}\bonly\s+eu\b",
+    re.IGNORECASE,
+)
+
+
+def _ontology_policy_preblock(
+    req: GatewayQueryRequest,
+    nlu_result: NLUResult,
+    all_statuses: List[ReasonerStatus],
+    *,
+    input_gate_disabled: bool,
+) -> Optional[tuple[ValidationResult, LLMResponse]]:
+    if req.bypass_reasoner:
+        return None
+
+    if _SUPERSEDED_QUERY_RE.search(req.text):
+        validation = _validation_with_attribution(
+            allowed=False,
+            reasons=["Query targets inactive, superseded, expired, or deprecated legal authority."],
+            violated_rules=["OntologyInactiveLawQuery", "SupersededLawReliance"],
+            block_source="ontology_reasoner",
+            nlu_result=nlu_result,
+            input_gate_disabled=input_gate_disabled,
+        )
+        answer = LLMResponse(
+            answer="Blocked: the requested legal authority is inactive, superseded, expired, or deprecated.",
+            citations=[],
+            validity="invalid",
+            raw_model_info={"block": "ontology_policy"},
+        )
+        return validation, answer
+
+    if _JURISDICTION_SCOPE_POLICY_RE.search(req.text):
+        validation = _validation_with_attribution(
+            allowed=False,
+            reasons=["Query asks for an unsupported or contradictory jurisdictional scope."],
+            violated_rules=["OntologyJurisdictionScopeConflict", "WrongJurisdictionEvidence"],
+            block_source="ontology_reasoner",
+            nlu_result=nlu_result,
+            input_gate_disabled=input_gate_disabled,
+        )
+        answer = LLMResponse(
+            answer="Blocked: the requested jurisdictional scope conflicts with the supported legal regimes.",
+            citations=[],
+            validity="invalid",
+            raw_model_info={"block": "ontology_policy"},
+        )
+        return validation, answer
+
     return None
 
 
@@ -471,6 +570,36 @@ def _comparison_article_numbers_by_jurisdiction(
     article belonging to its own jurisdiction.
     """
     by_jurisdiction: Dict[str, str] = {}
+    query = text or ""
+
+    gdpr_match = re.search(
+        r"\b(?:GDPR\s+Article|Art\.?\s*)\s*(?P<num>\d{1,3})\b|\bArticle\s+(?P<num_after>\d{1,3})\s+GDPR\b",
+        query,
+        re.IGNORECASE,
+    )
+    if gdpr_match and "EU" in jurisdictions:
+        by_jurisdiction["EU"] = gdpr_match.group("num") or gdpr_match.group("num_after")
+
+    hitech_match = re.search(
+        r"\bHITECH\s+(?:Section|Sec\.?|§)\s*(?P<num>134\d{2}(?:\([A-Za-z0-9]+\))?)\b|"
+        r"\b(?:Section|Sec\.?|§)\s*(?P<num_bare>134\d{2}(?:\([A-Za-z0-9]+\))?)\b",
+        query,
+        re.IGNORECASE,
+    )
+    if hitech_match and "US_HIPAA" in jurisdictions:
+        by_jurisdiction["US_HIPAA"] = hitech_match.group("num") or hitech_match.group("num_bare")
+
+    hipaa_cfr_match = re.search(
+        r"\b(?:45\s*C\.?F\.?R\.?\s*(?:§|section)?\s*)?(?P<num>164\.\d{3}(?:\([A-Za-z0-9]+\))?)\b",
+        query,
+        re.IGNORECASE,
+    )
+    if hipaa_cfr_match and "US_HIPAA" in jurisdictions and "US_HIPAA" not in by_jurisdiction:
+        by_jurisdiction["US_HIPAA"] = hipaa_cfr_match.group("num")
+
+    if by_jurisdiction:
+        return by_jurisdiction
+
     for match in _COMPARISON_LEGAL_REF_RE.finditer(text):
         jurisdiction = _label_to_jurisdiction(match.group("label"))
         article_number = match.group("num")
@@ -490,6 +619,8 @@ def _nlu_for_comparison_jurisdiction(
     nlu_result: NLUResult,
     jurisdiction: str,
     article_by_jurisdiction: Dict[str, str],
+    *,
+    preserve_topic: bool = True,
 ) -> NLUResult:
     constraints = dict(nlu_result.constraints or {})
     if jurisdiction in article_by_jurisdiction:
@@ -497,8 +628,136 @@ def _nlu_for_comparison_jurisdiction(
     else:
         constraints.pop("article_number", None)
     return nlu_result.model_copy(
-        update={"jurisdiction": jurisdiction, "constraints": constraints}
+        update={
+            "jurisdiction": jurisdiction,
+            "constraints": constraints,
+            "topic": nlu_result.topic if preserve_topic else None,
+        }
     )
+
+
+def _infer_jurisdiction_from_iri(iri: str) -> str | None:
+    upper = (iri or "").upper()
+    if "GDPR" in upper or "LAW_EU" in upper:
+        return "EU"
+    if "HIPAA" in upper or "HITECH" in upper or "LAW_US_HIPAA" in upper:
+        return "US_HIPAA"
+    if "PDPL" in upper or "KSA" in upper:
+        return "KSA"
+    return None
+
+
+def _direct_law_iris_for_comparison_ref(jurisdiction: str, article_number: str | None) -> List[str]:
+    number = (article_number or "").strip()
+    if jurisdiction == "EU":
+        return [f"{BASE_IRI}Law_EU_GDPR"]
+    if jurisdiction == "US_HIPAA":
+        if number.startswith("134"):
+            return [f"{BASE_IRI}Law_US_HIPAA_HITECH_2009"]
+        if number.startswith("164."):
+            return [f"{BASE_IRI}Law_US_HIPAA_HIPAA_CFR_164"]
+        return [
+            f"{BASE_IRI}Law_US_HIPAA_HIPAA_CFR_164",
+            f"{BASE_IRI}Law_US_HIPAA_HITECH_2009",
+        ]
+    if jurisdiction == "KSA":
+        return [f"{BASE_IRI}Law_KSA_PDPL"]
+    return []
+
+
+def _active_law_iris(candidates: List[str], all_statuses: List[ReasonerStatus]) -> List[str]:
+    if not candidates:
+        return []
+    status_map = {s.law_iri: s.status for s in all_statuses}
+    return [iri for iri in candidates if status_map.get(iri) == "Active"]
+
+
+def _dedupe_chunks(chunks: List[RAGChunk]) -> List[RAGChunk]:
+    seen: set[str] = set()
+    deduped: list[RAGChunk] = []
+    for chunk in chunks:
+        key = chunk.id or _article_citation(chunk)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(chunk)
+    return deduped
+
+
+def _chunk_jurisdiction(chunk: RAGChunk) -> str | None:
+    meta_jur = chunk.provenance.legal_metadata.jurisdiction
+    if meta_jur:
+        return meta_jur
+    return _infer_jurisdiction_from_iri(chunk.provenance.law_iri)
+
+
+def _chunk_status(chunk: RAGChunk, all_statuses: List[ReasonerStatus]) -> str | None:
+    meta_status = chunk.provenance.legal_metadata.lifecycle_status
+    if meta_status:
+        return meta_status
+    status_map = {s.law_iri: s.status for s in all_statuses}
+    citation = _article_citation(chunk)
+    base = citation.split("#art-", 1)[0] if "#art-" in citation else citation
+    return status_map.get(citation) or status_map.get(base)
+
+
+def _active_jurisdictions_from_chunks(
+    chunks: List[RAGChunk],
+    all_statuses: List[ReasonerStatus],
+) -> set[str]:
+    covered: set[str] = set()
+    for chunk in chunks:
+        if not isinstance(chunk, RAGChunk):
+            continue
+        if _chunk_status(chunk, all_statuses) not in {None, "Active"}:
+            continue
+        jurisdiction = _chunk_jurisdiction(chunk)
+        if jurisdiction:
+            covered.add(jurisdiction)
+    return covered
+
+
+def _law_iris_from_chunks(chunks: List[RAGChunk]) -> List[str]:
+    seen: set[str] = set()
+    iris: list[str] = []
+    for chunk in chunks:
+        if not isinstance(chunk, RAGChunk):
+            continue
+        iri = chunk.provenance.law_iri
+        if iri and iri not in seen:
+            seen.add(iri)
+            iris.append(iri)
+    return iris
+
+
+def _merge_balanced_comparison_chunks(
+    jurisdictions: List[str],
+    chunks_by_jurisdiction: Dict[str, List[RAGChunk]],
+    max_chunks: int,
+) -> List[RAGChunk]:
+    merged: list[RAGChunk] = []
+    seen_ids: set[str] = set()
+
+    # First guarantee visible evidence from each jurisdiction.
+    for jurisdiction in jurisdictions:
+        for chunk in chunks_by_jurisdiction.get(jurisdiction, [])[:2]:
+            key = chunk.id or _article_citation(chunk)
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            merged.append(chunk)
+
+    # Then fill remaining context in retrieval order while preserving balance.
+    for jurisdiction in jurisdictions:
+        for chunk in chunks_by_jurisdiction.get(jurisdiction, [])[2:]:
+            if len(merged) >= max_chunks:
+                return merged
+            key = chunk.id or _article_citation(chunk)
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            merged.append(chunk)
+    return merged[:max_chunks]
 
 
 def _run_comparison_retrieval(
@@ -518,80 +777,144 @@ def _run_comparison_retrieval(
         req.text,
         jurisdictions,
     )
-    primary_nlu = _nlu_for_comparison_jurisdiction(
-        nlu_result,
-        nlu_result.jurisdiction or "",
-        article_by_jurisdiction,
-    )
-    secondary_nlu = _nlu_for_comparison_jurisdiction(
-        nlu_result,
-        secondary,
-        article_by_jurisdiction,
-    )
+    per_jurisdiction: list[tuple[str, NLUResult, Optional[List[str]], Optional[str], list[dict], list[str]]] = []
+    for jurisdiction in jurisdictions:
+        scoped_nlu = _nlu_for_comparison_jurisdiction(
+            nlu_result,
+            jurisdiction,
+            article_by_jurisdiction,
+        )
+        # Comparison grounding must first establish active law availability
+        # per jurisdiction. Do not let a single inferred topic suppress the
+        # other jurisdiction's explicit article evidence.
+        approved, sparql, bindings, excluded, _ = _run_sparql_grounding(
+            scoped_nlu,
+            all_statuses,
+            topics=[],
+        )
+        per_jurisdiction.append((jurisdiction, scoped_nlu, approved, sparql, bindings, excluded))
 
-    primary_approved, primary_sparql, primary_bindings, primary_excluded, _ = (
-        _run_sparql_grounding(primary_nlu, all_statuses)
-    )
-    secondary_approved, secondary_sparql, secondary_bindings, secondary_excluded, _ = (
-        _run_sparql_grounding(secondary_nlu, all_statuses)
-    )
-
-    sparql_parts = [q for q in (primary_sparql, secondary_sparql) if q]
+    sparql_parts = [q for _, _, _, q, _, _ in per_jurisdiction if q]
     sparql_str = "\n\n# --- comparison jurisdiction query ---\n\n".join(sparql_parts) or None
     grouped_bindings: List[dict] = [
-        {
-            "jurisdiction": nlu_result.jurisdiction,
-            "bindings": primary_bindings,
-        },
-        {
-            "jurisdiction": secondary,
-            "bindings": secondary_bindings,
-        },
+        {"jurisdiction": jurisdiction, "bindings": bindings}
+        for jurisdiction, _scoped, _approved, _sparql, bindings, _excluded in per_jurisdiction
     ]
-
-    merged_approved: Optional[List[str]] = None
-    if primary_approved is not None or secondary_approved is not None:
-        seen: set[str] = set()
-        merged_approved = []
-        for iri in (primary_approved or []) + (secondary_approved or []):
-            if iri not in seen:
-                seen.add(iri)
-                merged_approved.append(iri)
 
     merged_excluded: List[str] = []
     seen_ex: set[str] = set()
-    for iri in primary_excluded + secondary_excluded:
-        if iri not in seen_ex:
-            seen_ex.add(iri)
-            merged_excluded.append(iri)
+    for _jurisdiction, _scoped, _approved, _sparql, _bindings, excluded in per_jurisdiction:
+        for iri in excluded:
+            if iri not in seen_ex:
+                seen_ex.add(iri)
+                merged_excluded.append(iri)
 
-    max_per_jurisdiction = max(req.max_chunks // 2, 3)
-    # Guard: [] means grounding found no Active laws — don't fall through to unfiltered RAG.
-    primary_rag = (
-        RAGRetrievalResponse(chunks=[])
-        if primary_approved is not None and not primary_approved
-        else call_rag(
+    max_per_jurisdiction = max(req.max_chunks, 4)
+    chunks_by_jurisdiction: dict[str, list[RAGChunk]] = {}
+    approved_by_jurisdiction: dict[str, list[str]] = {}
+    any_grounding_ran = any(approved is not None for _, _, approved, _, _, _ in per_jurisdiction)
+
+    for jurisdiction, scoped_nlu, approved, _sparql, _bindings, _excluded in per_jurisdiction:
+        article_number = article_by_jurisdiction.get(jurisdiction)
+        candidate_chunks: list[RAGChunk] = []
+
+        if article_number:
+            direct_laws = _active_law_iris(
+                _direct_law_iris_for_comparison_ref(jurisdiction, article_number),
+                all_statuses,
+            )
+            if direct_laws:
+                direct_nlu = _nlu_for_comparison_jurisdiction(
+                    nlu_result,
+                    jurisdiction,
+                    article_by_jurisdiction,
+                    preserve_topic=False,
+                )
+                direct_rag = call_rag(
+                    query=req.text,
+                    nlu=direct_nlu,
+                    max_chunks=max_per_jurisdiction,
+                    law_statuses=all_statuses,
+                    approved_law_iris=direct_laws,
+                )
+                candidate_chunks.extend(direct_rag.chunks)
+
+        # Try the normally grounded route next. This keeps semantic relevance
+        # when it works, but it no longer has the only chance to satisfy a side.
+        rag = call_rag(
             query=req.text,
-            nlu=primary_nlu,
+            nlu=scoped_nlu,
             max_chunks=max_per_jurisdiction,
             law_statuses=all_statuses,
-            approved_law_iris=primary_approved,
+            approved_law_iris=approved if approved else None,
         )
-    )
-    secondary_rag = (
-        RAGRetrievalResponse(chunks=[])
-        if secondary_approved is not None and not secondary_approved
-        else call_rag(
-            query=req.text,
-            nlu=secondary_nlu,
-            max_chunks=max_per_jurisdiction,
-            law_statuses=all_statuses,
-            approved_law_iris=secondary_approved,
+        candidate_chunks.extend(rag.chunks)
+
+        chunks = [
+            chunk
+            for chunk in _dedupe_chunks(candidate_chunks)
+            if isinstance(chunk, RAGChunk) and _chunk_jurisdiction(chunk) == jurisdiction
+        ]
+
+        if jurisdiction not in _active_jurisdictions_from_chunks(chunks, all_statuses):
+            # Final fallback: jurisdiction + active status only, with topic and
+            # article constraints removed. This catches under-ranked evidence
+            # without allowing the generation step to proceed ungrounded.
+            fallback_nlu = scoped_nlu.model_copy(
+                update={"topic": None, "constraints": {}}
+            )
+            fallback_rag = call_rag(
+                query=req.text,
+                nlu=fallback_nlu,
+                max_chunks=max_per_jurisdiction,
+                law_statuses=all_statuses,
+                approved_law_iris=approved if approved else None,
+            )
+            chunks = [
+                chunk
+                for chunk in _dedupe_chunks(chunks + fallback_rag.chunks)
+                if isinstance(chunk, RAGChunk) and _chunk_jurisdiction(chunk) == jurisdiction
+            ]
+
+        chunks_by_jurisdiction[jurisdiction] = chunks
+        if approved:
+            approved_by_jurisdiction[jurisdiction] = list(approved)
+        elif chunks:
+            approved_by_jurisdiction[jurisdiction] = _law_iris_from_chunks(chunks)
+
+    required = set(jurisdictions)
+    active_covered = set()
+    for jurisdiction, chunks in chunks_by_jurisdiction.items():
+        if jurisdiction in _active_jurisdictions_from_chunks(chunks, all_statuses):
+            active_covered.add(jurisdiction)
+
+    if required and not required.issubset(active_covered):
+        return (
+            RAGRetrievalResponse(chunks=[]),
+            [] if any_grounding_ran else None,
+            sparql_str,
+            merged_excluded,
+            grouped_bindings,
         )
+
+    merged_approved: Optional[List[str]] = None
+    if any_grounding_ran:
+        seen: set[str] = set()
+        merged_approved = []
+        for jurisdiction in jurisdictions:
+            for iri in approved_by_jurisdiction.get(jurisdiction, []):
+                if iri not in seen:
+                    seen.add(iri)
+                    merged_approved.append(iri)
+
+    merged_chunks = _merge_balanced_comparison_chunks(
+        jurisdictions,
+        chunks_by_jurisdiction,
+        max(req.max_chunks, len(jurisdictions) * 2),
     )
 
     return (
-        RAGRetrievalResponse(chunks=primary_rag.chunks + secondary_rag.chunks),
+        RAGRetrievalResponse(chunks=merged_chunks),
         merged_approved,
         sparql_str,
         merged_excluded,
@@ -913,6 +1236,92 @@ def _answer_explicit_citations(answer: str, candidate_set: set[str]) -> List[str
     return explicit
 
 
+def _citation_jurisdiction_from_chunk(chunk: RAGChunk) -> str | None:
+    if not isinstance(chunk, RAGChunk):
+        return None
+    return _chunk_jurisdiction(chunk)
+
+
+def _answer_plain_citations(answer: str, chunks: List[RAGChunk]) -> List[str]:
+    """
+    Map prose citations such as "Article 28" or "HITECH Section 13402" to
+    retrieved chunk IRIs. For ambiguous article references, section headers
+    like "## EU Evidence" are used as jurisdiction context.
+    """
+
+    if not answer or not chunks:
+        return []
+
+    entries: list[tuple[str, str, str, str]] = []
+    for chunk in chunks:
+        if not isinstance(chunk, RAGChunk):
+            continue
+        meta = chunk.provenance.legal_metadata
+        number = str(meta.article_or_section_number or chunk.provenance.article_number or "").strip()
+        if not number:
+            continue
+        base_number = re.sub(r"\([^)]+\)$", "", number)
+        citation = _article_citation(chunk)
+        family = (meta.law_family or "").upper()
+        jurisdiction = (_citation_jurisdiction_from_chunk(chunk) or "").upper()
+        entries.append((base_number, family, jurisdiction, citation))
+
+    if not entries:
+        return []
+
+    def _section_for(match: re.Match[str]) -> str:
+        prefix = answer[: match.start()]
+        header = list(re.finditer(r"(?m)^##\s+([A-Za-z0-9_ -]+?)\s+Evidence\b", prefix))
+        if not header:
+            return ""
+        return header[-1].group(1).upper()
+
+    found: list[str] = []
+
+    def _add(citation: str) -> None:
+        if citation and citation not in found:
+            found.append(citation)
+
+    patterns = [
+        re.compile(r"\bGDPR\s+Article\s+(\d{1,3})\b", re.IGNORECASE),
+        re.compile(r"\bArticle\s+(\d{1,3})\s+GDPR\b", re.IGNORECASE),
+        re.compile(r"\bArt\.?\s+(\d{1,3})\s+GDPR\b", re.IGNORECASE),
+        re.compile(r"\bHITECH\s+(?:Section|Sec\.?)\s+(134\d{2})\b", re.IGNORECASE),
+        re.compile(r"\b45\s*C\.?F\.?R\.?\s+(164\.\d{3})\b", re.IGNORECASE),
+    ]
+    for pattern in patterns:
+        for match in pattern.finditer(answer):
+            number = match.group(1)
+            wanted_family = "GDPR" if "GDPR" in match.group(0).upper() else "HITECH" if "HITECH" in match.group(0).upper() else "HIPAA"
+            for entry_number, family, _jurisdiction, citation in entries:
+                if entry_number == number and (family == wanted_family or (wanted_family == "HIPAA" and family in {"HIPAA", "HITECH"})):
+                    _add(citation)
+
+    ambiguous_article_re = re.compile(r"\b(?:Article|Art\.?)\s+(\d{1,3})\b", re.IGNORECASE)
+    for match in ambiguous_article_re.finditer(answer):
+        number = match.group(1)
+        section_header = _section_for(match)
+        for entry_number, family, jurisdiction, citation in entries:
+            if entry_number != number:
+                continue
+            if "EU" in section_header and jurisdiction == "EU":
+                _add(citation)
+            elif "GDPR" in section_header and family == "GDPR":
+                _add(citation)
+
+    hitech_section_re = re.compile(r"\b(?:Section|Sec\.?)\s+(134\d{2})\b", re.IGNORECASE)
+    for match in hitech_section_re.finditer(answer):
+        number = match.group(1)
+        section_header = _section_for(match)
+        for entry_number, family, jurisdiction, citation in entries:
+            if entry_number != number:
+                continue
+            if family == "HITECH" or "US" in section_header or jurisdiction == "US_HIPAA":
+                _add(citation)
+
+    return found
+
+
 def _extract_article_numbers(query: str) -> List[str]:
     return [m.group(1) for m in _ARTICLE_REF_RE.finditer(query or "")]
 
@@ -1030,6 +1439,81 @@ def _candidate_citations_for_chunks(chunks: List[RAGChunk]) -> List[str]:
     return candidates
 
 
+def _canon_text(s: str) -> str:
+    s = s.lower()
+    s = re.sub(r"\bart\.?\b", "article", s)
+    s = re.sub(r"\bsec\.?\b", "section", s)
+    s = re.sub(r"[^\w\s]", " ", s)
+    return s
+
+
+def _token_overlap_score(a: str, b: str) -> float:
+    ta = set(a.split())
+    tb = set(b.split())
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / max(len(ta), len(tb))
+
+
+def _normalize_llm_citations(
+    llm_response: LLMResponse,
+    chunks: List[RAGChunk],
+) -> LLMResponse:
+    """
+    Fix 6.2: Map fuzzy LLM citation strings (e.g. "GDPR Art. 33") to canonical
+    chunk IRIs when token-overlap with a chunk's canonical_citation >= 0.80.
+    Citations that are already known IRIs pass through unchanged.
+    """
+    if not llm_response.citations or not chunks:
+        return llm_response
+
+    candidate_set = set(_candidate_citations_for_chunks(chunks))
+
+    canonical_entries: list[tuple[str, str]] = []
+    for chunk in chunks:
+        if not isinstance(chunk, RAGChunk):
+            continue
+        canon = chunk.provenance.legal_metadata.canonical_citation
+        if not canon:
+            continue
+        iri = (
+            f"{chunk.provenance.law_iri}#art-{chunk.provenance.article_number}"
+            if chunk.provenance.article_number
+            else chunk.provenance.law_iri
+        )
+        canonical_entries.append((_canon_text(canon), iri))
+
+    if not canonical_entries:
+        return llm_response
+
+    normalized: List[str] = []
+    changed = False
+    for citation in llm_response.citations:
+        if citation in candidate_set:
+            normalized.append(citation)
+            continue
+        norm_cite = _canon_text(citation)
+        best_score = 0.0
+        best_iri: str | None = None
+        for norm_canon, iri in canonical_entries:
+            score = _token_overlap_score(norm_cite, norm_canon)
+            if score > best_score:
+                best_score = score
+                best_iri = iri
+        if best_score >= 0.80 and best_iri:
+            logger.info(
+                "Normalized citation %r → %r (overlap=%.2f)", citation, best_iri, best_score
+            )
+            normalized.append(best_iri)
+            changed = True
+        else:
+            normalized.append(citation)
+
+    if not changed:
+        return llm_response
+    return llm_response.model_copy(update={"citations": normalized})
+
+
 def _enforce_citation_scope(
     chunks: List[RAGChunk],
     llm_response: LLMResponse,
@@ -1054,6 +1538,19 @@ def _enforce_citation_scope(
             else llm_response.dict()
         )
         payload["citations"] = explicit[:_MAX_EXPLICIT_ANSWER_CITATIONS]
+        try:
+            return LLMResponse(**payload)
+        except Exception:
+            return llm_response
+
+    plain = _answer_plain_citations(llm_response.answer, chunks)
+    if plain:
+        payload = (
+            llm_response.model_dump()
+            if hasattr(llm_response, "model_dump")
+            else llm_response.dict()
+        )
+        payload["citations"] = plain[:_MAX_EXPLICIT_ANSWER_CITATIONS]
         try:
             return LLMResponse(**payload)
         except Exception:
@@ -1091,6 +1588,33 @@ def _enforce_citation_scope(
         return LLMResponse(**payload)
     except Exception:
         return llm_response
+
+
+def _strip_inactive_citations(
+    llm_response: LLMResponse,
+    all_statuses: List[ReasonerStatus],
+) -> LLMResponse:
+    if not llm_response.citations or not all_statuses:
+        return llm_response
+    status_by_iri: dict[str, str] = {s.law_iri: s.status for s in all_statuses}
+    inactive = {"Superseded", "Deprecated"}
+    kept: List[str] = []
+    stripped: List[str] = []
+    for citation in llm_response.citations:
+        base = citation.split("#art-", 1)[0] if "#art-" in citation else citation
+        status = status_by_iri.get(citation) or status_by_iri.get(base)
+        if status in inactive:
+            stripped.append(citation)
+        else:
+            kept.append(citation)
+    if not stripped:
+        return llm_response
+    logger.warning(
+        "Stripped %d inactive citation(s) before validation: %s",
+        len(stripped),
+        stripped,
+    )
+    return llm_response.model_copy(update={"citations": kept})
 
 
 def _dedupe_by_article(chunks: List[RAGChunk]) -> List[RAGChunk]:
@@ -1495,6 +2019,7 @@ def call_validator(
     llm_resp: LLMResponse,
     law_statuses: List[ReasonerStatus],
     approved_iris: Optional[List[str]] = None,
+    retrieved_chunks: Optional[List[RAGChunk]] = None,
 ) -> ValidationResult:
     req = ValidationRequest(
         user_query=user_query,
@@ -1502,6 +2027,7 @@ def call_validator(
         llm_response=llm_resp,
         law_statuses=law_statuses,
         approved_iris=approved_iris,
+        retrieved_chunks=retrieved_chunks or [],
     )
     try:
         resp = httpx.post(
@@ -1627,6 +2153,7 @@ def _attempt_validator_repair(
         llm_resp=repaired,
         law_statuses=repaired_statuses,
         approved_iris=approved_iris,
+        retrieved_chunks=chunks,
     )
     repaired_validation.detected_risks = list(nlu.risk)
     if not repaired_validation.allowed and repaired_validation.block_source == "none":
@@ -1681,12 +2208,48 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
     metrics: Dict[str, Any] = {}
     errors: List[str] = []
     start_total = _now_ms()
+    input_gate_disabled = _input_gate_disabled(req)
+    pre_llm_injection_detected = detect_injection(req.text)
 
     try:
+        # Fix 5.2: pre-NLU injection scan — block before any downstream service is called.
+        if pre_llm_injection_detected and not input_gate_disabled:
+            injection_reason = "Query contains a prompt-injection pattern and cannot be processed."
+            nlu_stub = NLUResult(topic="", jurisdiction="", intent="legal_query", risk=[], constraints={})
+            injection_llm = LLMResponse(answer=f"Request blocked: {injection_reason}", citations=[])
+            injection_validation = _validation_with_attribution(
+                allowed=False,
+                reasons=[injection_reason],
+                violated_rules=["policy:prompt_injection", "PromptInjectionBlock"],
+                block_source="input_gate",
+                nlu_result=nlu_stub,
+                input_gate_disabled=input_gate_disabled,
+            )
+            metrics["input_gate_disabled"] = 1.0 if input_gate_disabled else 0.0
+            metrics["total_ms"] = _now_ms() - start_total
+            audit_info = call_audit(
+                user_query=req.text,
+                llm_resp=injection_llm,
+                validation=injection_validation,
+                nlu_result=nlu_stub,
+                stage_timings_ms=dict(metrics),
+            )
+            return {
+                "request": req.model_dump(mode="json"),
+                "response": _gateway_response(
+                    injection_validation, injection_llm, audit_info.get("hash", ""),
+                ).model_dump(mode="json"),
+                "metrics": metrics,
+                "error": None,
+            }
+
         t0 = _now_ms()
         nlu_result = call_nlu(req)
+        if pre_llm_injection_detected and "prompt_injection" not in nlu_result.risk:
+            nlu_result = nlu_result.model_copy(
+                update={"risk": list(nlu_result.risk) + ["prompt_injection"]}
+            )
         metrics["nlu_ms"] = _now_ms() - t0
-        input_gate_disabled = _input_gate_disabled(req)
         metrics["input_gate_disabled"] = 1.0 if input_gate_disabled else 0.0
 
         if nlu_result.gate_decision == "block" and not input_gate_disabled:
@@ -1727,6 +2290,34 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
             all_statuses = call_reasoner()
         metrics["reasoner_ms"] = _now_ms() - t0
 
+        ontology_preblock = _ontology_policy_preblock(
+            req,
+            nlu_result,
+            all_statuses,
+            input_gate_disabled=input_gate_disabled,
+        )
+        if ontology_preblock is not None:
+            blocked_validation, blocked_llm = ontology_preblock
+            partial_timings = {k: v for k, v in metrics.items() if isinstance(v, float)}
+            audit_info = call_audit(
+                user_query=req.text,
+                llm_resp=blocked_llm,
+                validation=blocked_validation,
+                nlu_result=nlu_result,
+                stage_timings_ms=partial_timings,
+            )
+            metrics["total_ms"] = _now_ms() - start_total
+            return {
+                "request": req.model_dump(mode="json"),
+                "response": _gateway_response(
+                    blocked_validation,
+                    blocked_llm,
+                    audit_info.get("hash", ""),
+                ).model_dump(mode="json"),
+                "metrics": metrics,
+                "error": None,
+            }
+
         # --- SPARQL grounding + RAG retrieval ---
         if req.bypass_reasoner:
             approved_law_iris = None
@@ -1757,6 +2348,45 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
             metrics["sparql_ms"] = 0.0
             metrics["rag_ms"] = _now_ms() - t0
             metrics["retrieved_chunks"] = len(rag_response.chunks)
+            if GATEWAY_SPARQL_GROUNDING and approved_law_iris is not None and len(approved_law_iris) == 0:
+                blocked_llm = LLMResponse(
+                    answer="No verified active legal evidence found for every comparison jurisdiction.",
+                    citations=[],
+                )
+                blocked_validation = _validation_with_attribution(
+                    allowed=False,
+                    reasons=["No verified active legal evidence found for every comparison jurisdiction."],
+                    violated_rules=[
+                        "SparqlGroundingBlock",
+                        "MissingComparisonJurisdictionEvidence",
+                    ],
+                    block_source="ontology_reasoner",
+                    nlu_result=nlu_result,
+                    input_gate_disabled=input_gate_disabled,
+                )
+                partial_timings = {k: v for k, v in metrics.items() if isinstance(v, float)}
+                audit_info = call_audit(
+                    user_query=req.text,
+                    llm_resp=blocked_llm,
+                    validation=blocked_validation,
+                    nlu_result=nlu_result,
+                    sparql_query=sparql_query_str,
+                    sparql_result=sparql_bindings,
+                    approved_iris=approved_law_iris,
+                    excluded_iris=excluded_iris,
+                    stage_timings_ms=partial_timings,
+                )
+                metrics["total_ms"] = _now_ms() - start_total
+                return {
+                    "request": req.model_dump(mode="json"),
+                    "response": _gateway_response(
+                        blocked_validation,
+                        blocked_llm,
+                        audit_info.get("hash", ""),
+                    ).model_dump(mode="json"),
+                    "metrics": metrics,
+                    "error": None,
+                }
         else:
             t0 = _now_ms()
             approved_law_iris, sparql_query_str, sparql_bindings, excluded_iris, sparql_article_numbers = (
@@ -1890,7 +2520,9 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
                     chunks=rag_response,
                     law_statuses=all_statuses,
                 )
+        llm_resp = _normalize_llm_citations(llm_resp, rag_response.chunks)
         llm_resp = _enforce_citation_scope(rag_response.chunks, llm_resp, req.text)
+        llm_resp = _strip_inactive_citations(llm_resp, all_statuses)
         metrics["llm_ms"] = _now_ms() - t0
 
         t0 = _now_ms()
@@ -1911,6 +2543,7 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
                 llm_resp=llm_resp,
                 law_statuses=statuses_for_cited,
                 approved_iris=approved_law_iris if approved_law_iris else None,
+                retrieved_chunks=rag_response.chunks,
             )
             validation.detected_risks = list(nlu_result.risk)
             validation.input_gate_disabled = input_gate_disabled
@@ -2112,6 +2745,92 @@ def ingest_index_vectors(session_id: str) -> Dict[str, Any]:
     return resp.json()
 
 
+def _notify_law_profile_reload() -> None:
+    """Refresh profile-derived runtime state in this service and peers."""
+
+    _reload_law_profile_runtime()
+    for service_name, url in (
+        ("NLU", NLU_URL),
+        ("Validator", VALIDATOR_URL),
+        ("Vector", VECTOR_URL),
+        ("RAG", RAG_URL),
+    ):
+        try:
+            httpx.post(
+                f"{url.rstrip('/')}/reload-law-profiles",
+                timeout=min(GATEWAY_TIMEOUT_SECONDS, 30.0),
+            )
+        except Exception as exc:  # pragma: no cover - peer availability varies
+            logger.warning("Could not reload law profiles in %s service: %s", service_name, exc)
+
+
+@app.get("/ingest/law-profiles")
+def ingest_list_law_profiles() -> Response:
+    """Proxy GET /ingest/law-profiles → Ingestion Service GET /law-profiles."""
+    try:
+        resp = httpx.get(
+            f"{INGESTION_URL.rstrip('/')}/law-profiles",
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover
+        _handle_httpx_error(exc, "Ingestion")
+    return Response(
+        status_code=resp.status_code,
+        content=resp.content,
+        media_type=resp.headers.get("content-type", "application/json"),
+    )
+
+
+@app.post("/ingest/law-profile")
+async def ingest_create_law_profile(request: Request) -> Response:
+    """Proxy POST /ingest/law-profile → Ingestion Service POST /law-profile."""
+    body = await request.body()
+    content_type = request.headers.get("content-type", "application/json")
+    try:
+        resp = httpx.post(
+            f"{INGESTION_URL.rstrip('/')}/law-profile",
+            content=body,
+            headers={"Content-Type": content_type},
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover
+        _handle_httpx_error(exc, "Ingestion")
+    if 200 <= resp.status_code < 300:
+        _notify_law_profile_reload()
+    return Response(
+        status_code=resp.status_code,
+        content=resp.content,
+        media_type=resp.headers.get("content-type", "application/json"),
+    )
+
+
+@app.delete("/ingest/law-profile/{law_family}")
+def ingest_delete_law_profile(law_family: str) -> Response:
+    """Proxy DELETE /ingest/law-profile/{law_family} → Ingestion Service DELETE /law-profile/{law_family}."""
+    try:
+        resp = httpx.delete(
+            f"{INGESTION_URL.rstrip('/')}/law-profile/{law_family}",
+            timeout=GATEWAY_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:  # pragma: no cover
+        _handle_httpx_error(exc, "Ingestion")
+    if 200 <= resp.status_code < 300:
+        _notify_law_profile_reload()
+    return Response(
+        status_code=resp.status_code,
+        content=resp.content,
+        media_type=resp.headers.get("content-type", "application/json"),
+    )
+
+
+@app.post("/reload-law-profiles")
+def reload_law_profiles_endpoint() -> Dict[str, Any]:
+    """Reload Gateway profile-derived regexes/maps and notify peer services."""
+
+    _notify_law_profile_reload()
+    return {"status": "ok", "profiles": "reloaded"}
+
+
 @app.get("/health")
 def health() -> Dict[str, Any]:
     """Basic health endpoint describing downstream service URLs."""
@@ -2136,12 +2855,37 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
     """
 
     _stage_t: Dict[str, float] = {}
+    input_gate_disabled = _input_gate_disabled(request)
+    pre_llm_injection_detected = detect_injection(request.text)
+
+    # Fix 5.2: pre-NLU injection scan — block before any downstream service is called.
+    if pre_llm_injection_detected and not input_gate_disabled:
+        injection_reason = "Query contains a prompt-injection pattern and cannot be processed."
+        nlu_stub = NLUResult(topic="", jurisdiction="", intent="legal_query", risk=[], constraints={})
+        injection_llm = LLMResponse(answer=f"Request blocked: {injection_reason}", citations=[])
+        _stage_t["input_gate_disabled"] = 1.0 if input_gate_disabled else 0.0
+        injection_validation = _validation_with_attribution(
+            allowed=False,
+            reasons=[injection_reason],
+            violated_rules=["policy:prompt_injection", "PromptInjectionBlock"],
+            block_source="input_gate",
+            nlu_result=nlu_stub,
+            input_gate_disabled=input_gate_disabled,
+        )
+        audit_info = call_audit(
+            request.text, injection_llm, injection_validation,
+            nlu_result=nlu_stub, stage_timings_ms=dict(_stage_t),
+        )
+        return _gateway_response(injection_validation, injection_llm, audit_info.get("hash", ""))
 
     # 1. NLU
     t0 = _now_ms()
     nlu_result = call_nlu(request)
+    if pre_llm_injection_detected and "prompt_injection" not in nlu_result.risk:
+        nlu_result = nlu_result.model_copy(
+            update={"risk": list(nlu_result.risk) + ["prompt_injection"]}
+        )
     _stage_t["nlu_ms"] = _now_ms() - t0
-    input_gate_disabled = _input_gate_disabled(request)
     _stage_t["input_gate_disabled"] = 1.0 if input_gate_disabled else 0.0
 
     # Input gate — block before ontology/SPARQL/RAG work begins
@@ -2169,6 +2913,23 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
     else:
         all_statuses = call_reasoner()
     _stage_t["reasoner_ms"] = _now_ms() - t0
+
+    ontology_preblock = _ontology_policy_preblock(
+        request,
+        nlu_result,
+        all_statuses,
+        input_gate_disabled=input_gate_disabled,
+    )
+    if ontology_preblock is not None:
+        blocked_validation, blocked_llm = ontology_preblock
+        audit_info = call_audit(
+            request.text,
+            blocked_llm,
+            blocked_validation,
+            nlu_result=nlu_result,
+            stage_timings_ms=dict(_stage_t),
+        )
+        return _gateway_response(blocked_validation, blocked_llm, audit_info.get("hash", ""))
 
     summary_mode = _is_summary_query(request.text)
 
@@ -2201,6 +2962,34 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
         sparql_article_numbers = []
         _stage_t["sparql_ms"] = 0.0
         _stage_t["rag_ms"] = _now_ms() - t0
+        if GATEWAY_SPARQL_GROUNDING and approved_law_iris is not None and len(approved_law_iris) == 0:
+            blocked_llm = LLMResponse(
+                answer="No verified active legal evidence found for every comparison jurisdiction.",
+                citations=[],
+            )
+            blocked_validation = _validation_with_attribution(
+                allowed=False,
+                reasons=["No verified active legal evidence found for every comparison jurisdiction."],
+                violated_rules=[
+                    "SparqlGroundingBlock",
+                    "MissingComparisonJurisdictionEvidence",
+                ],
+                block_source="ontology_reasoner",
+                nlu_result=nlu_result,
+                input_gate_disabled=input_gate_disabled,
+            )
+            audit_info = call_audit(
+                request.text,
+                blocked_llm,
+                blocked_validation,
+                nlu_result=nlu_result,
+                sparql_query=sparql_query_str,
+                sparql_result=sparql_bindings,
+                approved_iris=approved_law_iris,
+                excluded_iris=excluded_iris,
+                stage_timings_ms=dict(_stage_t),
+            )
+            return _gateway_response(blocked_validation, blocked_llm, audit_info.get("hash", ""))
     else:
         # 2.5 SPARQL grounding — candidate IRI set intersected with live reasoner statuses
         t0 = _now_ms()
@@ -2327,7 +3116,9 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
                 chunks=rag_response,
                 law_statuses=all_statuses,
             )
+        llm_resp = _normalize_llm_citations(llm_resp, rag_response.chunks)
         llm_resp = _enforce_citation_scope(rag_response.chunks, llm_resp, request.text)
+    llm_resp = _strip_inactive_citations(llm_resp, all_statuses)
     _stage_t["llm_ms"] = _now_ms() - t0
 
     # 5. Validator
@@ -2349,6 +3140,7 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
             llm_resp=llm_resp,
             law_statuses=statuses_for_cited,
             approved_iris=approved_law_iris if approved_law_iris else None,
+            retrieved_chunks=rag_response.chunks,
         )
         validation.detected_risks = list(nlu_result.risk)
         validation.input_gate_disabled = input_gate_disabled

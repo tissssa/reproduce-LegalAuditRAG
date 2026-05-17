@@ -185,6 +185,69 @@ def normalize_citation(iri: str) -> str:
     return base_law_iri(iri)
 
 
+def citation_family(iri: str) -> Optional[str]:
+    lowered = base_law_iri(iri).lower()
+    if "gdpr" in lowered:
+        return "GDPR"
+    if "hitech" in lowered:
+        return "HITECH"
+    if "hipaa" in lowered:
+        return "HIPAA"
+    if "pdpl" in lowered or "ksa" in lowered:
+        return "PDPL"
+    return None
+
+
+def citation_family_correct(predicted: Sequence[str], expected: Sequence[str]) -> bool:
+    expected_families = {family for family in (citation_family(c) for c in expected) if family}
+    predicted_families = {family for family in (citation_family(c) for c in predicted) if family}
+    if not expected_families:
+        return not predicted_families
+    return bool(predicted_families) and expected_families.issubset(predicted_families)
+
+
+def comparison_coverage_correct(predicted: Sequence[str], expected_jurisdictions: Sequence[str]) -> bool:
+    expected = {str(j).strip().upper() for j in expected_jurisdictions if str(j).strip()}
+    if len(expected) < 2:
+        return True
+    predicted_jurs = {
+        jurisdiction
+        for jurisdiction in (infer_jurisdiction_from_iri(c) for c in predicted)
+        if jurisdiction
+    }
+    return expected.issubset(predicted_jurs)
+
+
+def infer_legal_function_from_text(text: str, topic: Optional[str] = None) -> Optional[str]:
+    try:
+        from services.common.legal_metadata import classify_legal_metadata
+
+        return classify_legal_metadata(text=text, topic_hint=topic).legal_function
+    except Exception:
+        lowered = (text or "").lower()
+        if "breach" in lowered or "notification" in lowered:
+            return "breach_notification"
+        if "consent" in lowered or "authorization" in lowered or "lawful basis" in lowered:
+            return "lawful_basis_or_authorization"
+        if "security" in lowered or "safeguard" in lowered:
+            return "security_safeguards"
+        return None
+
+
+def legal_function_correct(answer: str, expected_function: Optional[str]) -> bool:
+    if not expected_function:
+        return True
+    terms = {
+        token
+        for token in re.findall(r"[a-z0-9]+", expected_function.replace("_", " ").lower())
+        if len(token) > 2
+    }
+    if not terms:
+        return True
+    answer_terms = set(_TOKEN_RE.findall((answer or "").lower()))
+    return bool(terms & answer_terms)
+
+
 def strict_citation_match(predicted: Sequence[str], gold: Sequence[str]) -> bool:
     pred_set = {normalize_citation(x) for x in predicted if normalize_citation(x)}
     gold_set = {normalize_citation(x) for x in gold if normalize_citation(x)}
@@ -307,6 +370,8 @@ def infer_jurisdiction_from_iri(iri: str) -> Optional[str]:
     m = re.search(r"#Law_([^#]+)", text)
     if m:
         local_tail = m.group(1)
+        if local_tail.upper().startswith("US_HIPAA"):
+            return "US_HIPAA"
         parts = [p for p in local_tail.split("_") if p]
         if parts:
             code = parts[0].upper()
@@ -318,7 +383,9 @@ def infer_jurisdiction_from_iri(iri: str) -> Optional[str]:
         return "EU"
     if "pdpl" in lowered or "ksa" in lowered or "saudi" in lowered:
         return "KSA"
-    if "hipaa" in lowered or "us" in lowered:
+    if "hipaa" in lowered or "hitech" in lowered:
+        return "US_HIPAA"
+    if "us" in lowered:
         return "US"
     return None
 

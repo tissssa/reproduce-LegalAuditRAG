@@ -222,7 +222,6 @@ def _plot_grouped_bars(
 
     ax.set_xticks(x)
     ax.set_xticklabels(metric_labels, rotation=18, ha="right")
-    ax.set_title(title, fontsize=11)
     _style_axes(ax, ylabel=ylabel)
     ax.legend(title="Evaluation Mode")
     return _save(fig, out_path)
@@ -515,12 +514,10 @@ def _plot_latency_by_stage(mode_rows: list[dict[str, Any]], results_dir: Path, c
         names = [name for k, name in labels if k in stages]
         values = [stages[k] for k in keys]
         bars = ax.bar(names, values, color="#8da0cb")
-        ax.set_title("Latency By Pipeline Stage")
     else:
         names = [MODE_LABELS.get(str(r.get("mode")), str(r.get("mode"))) for r in mode_rows]
         values = [_float(r.get("latency_p95_ms")) for r in mode_rows]
         bars = ax.bar(names, values, color=[MODE_COLORS.get(str(r.get("mode")), "#999999") for r in mode_rows])
-        ax.set_title("Latency By Evaluation Mode")
     for bar in bars:
         h = bar.get_height()
         ax.text(bar.get_x() + bar.get_width() / 2, h + max(values or [1]) * 0.02, f"{h:.0f}", ha="center", fontsize=8)
@@ -543,7 +540,6 @@ def _plot_runtime_overhead(mode_rows: list[dict[str, Any]], curves_dir: Path) ->
     for bar in bars:
         h = bar.get_height()
         ax.text(bar.get_x() + bar.get_width() / 2, h + max(values or [1]) * 0.02, f"{h:.0f}", ha="center", fontsize=8)
-    ax.set_title("Runtime Overhead vs Baseline")
     ax.set_ylabel("p95 overhead (ms)")
     ax.grid(axis="y", alpha=0.25)
     return _save(fig, curves_dir / "runtime_overhead.png")
@@ -573,7 +569,7 @@ def generate_publication_curves(results_dir: Path, curves_dir: Path) -> list[str
         "curves_dir": _repo_path(curves_dir),
         "generated_curves": written,
         "notes": [
-            "Figure titles and labels use neutral captions; interpretation text belongs in the paper.",
+            "Figure titles are omitted so manuscript captions provide the figure titles.",
             "Latency by stage uses batch_full_run.jsonl stage timings when available; otherwise it falls back to p95 total latency by mode.",
             "Deprecated-law leakage is calculated from deprecated HIPAA test-rule query IDs in queries_scored_<mode>.csv.",
         ],

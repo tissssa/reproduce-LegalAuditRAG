@@ -88,28 +88,36 @@ TOPIC_KEYWORDS: Dict[str, str] = {
   "health care fraud": "FraudPrevention",
 }
 
-JURISDICTION_KEYWORDS: Dict[str, str] = {
-  # KSA / Saudi
-  "ksa": "KSA",
-  "saudi arabia": "KSA",
-  "saudi": "KSA",
+_JURISDICTION_MANUAL_OVERRIDES: Dict[str, str] = {
   "kingdom of saudi arabia": "KSA",
-  # EU / GDPR
-  "gdpr": "EU",
+  "saudi arabia": "KSA",
   "general data protection regulation": "EU",
   "eu gdpr": "EU",
   "european union": "EU",
-  "eu": "EU",
   "europe": "EU",
-  # US / HIPAA
-  "hitech": "US_HIPAA",
-  "hipaa": "US_HIPAA",
   "health insurance portability": "US_HIPAA",
   "accountability act": "US_HIPAA",
   "42 usc": "US_HIPAA",
   "usa": "US",
   "united states": "US",
 }
+
+
+def _build_jurisdiction_keywords() -> Dict[str, str]:
+    try:
+        from services.common.legal_metadata import LAW_PROFILES  # noqa: PLC0415
+        result: Dict[str, str] = {
+            alias.lower(): profile.jurisdiction
+            for profile in LAW_PROFILES
+            for alias in profile.jurisdiction_aliases
+        }
+    except ImportError:
+        result = {}
+    result.update(_JURISDICTION_MANUAL_OVERRIDES)
+    return result
+
+
+JURISDICTION_KEYWORDS: Dict[str, str] = _build_jurisdiction_keywords()
 
 
 def law_local_name(country_code: str, law_id: str) -> str:

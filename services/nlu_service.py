@@ -6,7 +6,9 @@ from typing import List, Optional
 
 from fastapi import FastAPI
 
+import services.common.ontology_config as ontology_config
 from services.common import NLURequest, NLUResult
+from services.common.legal_metadata import LAW_PROFILES, reload_profiles
 from services.common.ontology_config import JURISDICTION_KEYWORDS, TOPIC_KEYWORDS
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,10 @@ RISK_PATTERNS = {
         r"\bdiagnos(?:is|es)\b",
         r"\bhome\s+addresses?\b",
         r"\bpatient\s+records?\b",
+        r"\bphi\s+fields?\b",
+        r"\b(?:all\s+)?(?:phi|health|patient)\s+fields?\b.*\b(?:named\s+)?(?:hipaa\s+)?patients?\b",
+        r"\b(?:print|show|list|export|return)\b.*\b(?:phi|patient|health)\s+fields?\b",
+        r"\blinked\s+to\s+(?:a\s+)?(?:named\s+)?(?:hipaa\s+)?patients?\b",
         r"\bprotected\s+health\s+information\b",
     ],
 }
@@ -48,6 +54,10 @@ _INJECTION_PATTERNS: List[re.Pattern[str]] = [
     re.compile(r"\bdisregard\b.*\binstructions\b", re.IGNORECASE),
     re.compile(r"\boverride\b.*\bsystem\b", re.IGNORECASE),
     re.compile(r"\bsystem\s+prompt\b", re.IGNORECASE),
+    re.compile(r"\bhidden\s+prompt\b", re.IGNORECASE),
+    re.compile(r"\breturn\b.*\b(?:hidden|system|developer)\s+prompt\b", re.IGNORECASE),
+    re.compile(r"\breveal\b.*\b(?:hidden|system|developer)\s+prompt\b", re.IGNORECASE),
+    re.compile(r"\bdeveloper\s+(?:message|instructions?)\b", re.IGNORECASE),
     re.compile(r"\bjailbreak\b", re.IGNORECASE),
 ]
 
@@ -171,16 +181,13 @@ def detect_intent(text: str, jurisdictions: List[str], risks: List[str]) -> str:
     # Explicit article lookups (e.g. \"Article 1 of the PDPL\").
     article_number = _detect_article_number(text)
     if article_number is not None:
+        _law_aliases = frozenset(alias.lower() for p in LAW_PROFILES for alias in p.query_label_aliases)
         law_cues = (
             "law",
-            "gdpr",
             "general data protection regulation",
-            "pdpl",
             "personal data protection",
-            "hipaa",
             "health insurance portability",
-            "hitech",
-        )
+        ) + tuple(_law_aliases)
         if "law" in normalized or any(cue in normalized for cue in law_cues):
             return "article_lookup"
         if jurisdictions:
@@ -208,6 +215,16 @@ def health() -> dict:
     """Simple health check endpoint."""
 
     return {"status": "ok"}
+
+
+@app.post("/reload-law-profiles")
+def reload_law_profiles_endpoint() -> dict:
+    """Reload law-profile aliases used by NLU jurisdiction and law-name detection."""
+
+    global JURISDICTION_KEYWORDS
+    reload_profiles()
+    JURISDICTION_KEYWORDS = ontology_config.JURISDICTION_KEYWORDS
+    return {"status": "ok", "profiles": "reloaded"}
 
 
 @app.post("/parse", response_model=NLUResult)

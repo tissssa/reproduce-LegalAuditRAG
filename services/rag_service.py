@@ -12,11 +12,13 @@ from pydantic import BaseModel, Field
 
 from services.common import (
     ChunkProvenance,
+    LegalMetadata,
     ReasonerStatus,
     RAGChunk,
     RAGRetrievalRequest,
     RAGRetrievalResponse,
 )
+from services.common.legal_metadata import classify_legal_metadata, metadata_from_payload, reload_profiles
 from services.common.vector_config import EMBEDDING_VERSION
 
 logger = logging.getLogger(__name__)
@@ -64,6 +66,10 @@ class IndexChunk(BaseModel):
     paragraph_idx: Optional[int] = Field(
         None,
         description="Paragraph index for hierarchical subchunks (0 = full article chunk).",
+    )
+    legal_metadata: LegalMetadata = Field(
+        default_factory=LegalMetadata,
+        description="Structured law-agnostic metadata for this indexed chunk.",
     )
     text: str = Field(..., description="Plaintext content of the chunk.")
 
@@ -315,6 +321,14 @@ app = FastAPI(
 )
 
 
+@app.post("/reload-law-profiles")
+def reload_law_profiles_endpoint() -> dict:
+    """Reload dynamic law-profile metadata helpers."""
+
+    reload_profiles()
+    return {"status": "ok", "profiles": "reloaded"}
+
+
 @app.get("/health")
 def health() -> dict:
     """Simple health check endpoint."""
@@ -437,6 +451,7 @@ def retrieve(request: RAGRetrievalRequest) -> RAGRetrievalResponse:
                 law_iri=law_iri,
                 article_number=article_number,
                 source_uri=source_uri,
+                legal_metadata=metadata_from_payload(payload),
             )
             rag_chunks.append(
                 RAGChunk(
@@ -468,6 +483,15 @@ def retrieve(request: RAGRetrievalRequest) -> RAGRetrievalResponse:
             law_iri=chunk.law_iri,
             article_number=chunk.article_number,
             source_uri=None,
+            legal_metadata=chunk.legal_metadata or classify_legal_metadata(
+                title=chunk.article_title or "",
+                text=chunk.text,
+                law_hint=chunk.law_iri,
+                jurisdiction_hint=chunk.jurisdiction,
+                article_number_hint=chunk.article_number,
+                topic_hint=chunk.topic,
+                status_hint=chunk.status,
+            ),
         )
         rag_chunks.append(
             RAGChunk(

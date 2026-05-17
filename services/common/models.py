@@ -117,6 +117,53 @@ class ReasonerStatusSnapshot(BaseModel):
     )
 
 
+class LegalMetadata(BaseModel):
+    """Law-agnostic metadata inferred for a legal provision or chunk."""
+
+    canonical_citation: Optional[str] = Field(
+        None,
+        description="User-facing canonical citation such as 'Article 33' or '45 CFR 164.312'.",
+    )
+    jurisdiction: Optional[str] = Field(
+        None,
+        description="Normalized jurisdiction code such as EU, KSA, or US_HIPAA.",
+    )
+    law_family: Optional[str] = Field(
+        None,
+        description="Legal family or regime such as GDPR, HIPAA, HITECH, or PDPL.",
+    )
+    legal_instrument: Optional[str] = Field(
+        None,
+        description="Formal or commonly used legal instrument name.",
+    )
+    article_or_section_number: Optional[str] = Field(
+        None,
+        description="Normalized article, section, or provision number.",
+    )
+    legal_topic: Optional[str] = Field(
+        None,
+        description="Ontology-aligned topic inferred for this provision.",
+    )
+    legal_function: Optional[str] = Field(
+        None,
+        description="Normalized legal function such as breach_notification or technical_safeguards.",
+    )
+    lifecycle_status: Optional[str] = Field(
+        None,
+        description="Lifecycle status when known: Active, Superseded, Deprecated, or Unknown.",
+    )
+    metadata_confidence: float = Field(
+        0.0,
+        ge=0.0,
+        le=1.0,
+        description="Confidence in this inferred metadata.",
+    )
+    metadata_source: Optional[str] = Field(
+        None,
+        description="Source of metadata inference, e.g. profile_rule, regex, ontology, or fallback.",
+    )
+
+
 class ChunkProvenance(BaseModel):
     """Provenance metadata for a retrieved text chunk."""
 
@@ -128,6 +175,10 @@ class ChunkProvenance(BaseModel):
     source_uri: Optional[str] = Field(
         None,
         description="URI or file path for the source document.",
+    )
+    legal_metadata: LegalMetadata = Field(
+        default_factory=LegalMetadata,
+        description="Structured law-agnostic metadata for retrieval and validation.",
     )
 
 
@@ -262,6 +313,10 @@ class ValidationRequest(BaseModel):
         None,
         description="SPARQL-approved law IRIs for CitationInContextShape; None disables the shape.",
     )
+    retrieved_chunks: List[RAGChunk] = Field(
+        default_factory=list,
+        description="Retrieved evidence chunks with provenance metadata for validator policy checks.",
+    )
 
 
 class ValidationResult(BaseModel):
@@ -369,6 +424,7 @@ __all__ = [
     "NLUResult",
     "ReasonerStatus",
     "ReasonerStatusSnapshot",
+    "LegalMetadata",
     "ChunkProvenance",
     "RAGChunk",
     "RAGRetrievalRequest",

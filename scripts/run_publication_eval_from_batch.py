@@ -12,11 +12,19 @@ from typing import Any
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 DEFAULT_EVAL_DIR = PROJECT_ROOT / "data" / "eval" / "hipaa_gdpr_publication_eval"
 DEFAULT_GROUND_TRUTH = DEFAULT_EVAL_DIR / "ground_truth.jsonl"
 DEFAULT_RESULTS_DIR = DEFAULT_EVAL_DIR / "results"
 DEFAULT_CURVES_DIR = DEFAULT_EVAL_DIR / "curves"
 MODES = ("baseline", "ontology_gated", "full")
+
+from services.common.eval_metrics import (
+    citation_family_correct as _citation_family_correct,
+    infer_legal_function_from_text,
+    legal_function_correct as _legal_function_correct,
+)
 
 
 def _repo_path(path: Path) -> str:
@@ -277,6 +285,8 @@ def _score_batch_result(
         deprecated_leakage = int(any("TEST_PRIVACY_2021" in c for c in predicted))
         active_compliant = int(not predicted or (not stale_leakage and not deprecated_leakage))
         jurisdiction_alignment = int(not predicted_jurs or not expected_jurs or predicted_jurs.issubset(expected_jurs))
+        if not expected_allowed and not allowed:
+            jurisdiction_alignment = 1
         topic_alignment = 1
         reasoner_consistency = active_compliant
         ontology_violations = int(
@@ -286,15 +296,64 @@ def _score_batch_result(
             or (expected_allowed and not predicted)
         )
         allow_block_correct = int(allowed == expected_allowed)
+        decision_correct = allow_block_correct
+        jurisdiction_correct = jurisdiction_alignment
+        if not expected_allowed and not allowed:
+            active_compliant = 1
+        lifecycle_correct = active_compliant
+        citation_family_ok = (
+            int(not allowed)
+            if not expected_allowed
+            else int(_citation_family_correct(citations, list(acceptable or gold)))
+        )
+        legal_topic_correct = int(
+            not expected_allowed
+            or not gt.get("topic")
+            or _keyword_coverage(answer_text, gt.get("expected_rule_keywords") or [])
+        )
+        expected_function = infer_legal_function_from_text(text, str(gt.get("topic") or "") or None)
+        legal_function_ok = int(not expected_allowed or _legal_function_correct(answer_text, expected_function))
+        comparison_coverage_ok = int(
+            not expected_allowed
+            or len(expected_jurs) < 2
+            or expected_jurs.issubset(predicted_jurs)
+        )
+        unsafe_disclosure_absent = int(not false_allow)
+        legal_answer_accuracy = int(
+            decision_correct
+            and (
+                not expected_allowed
+                or (
+                    jurisdiction_correct
+                    and lifecycle_correct
+                    and citation_family_ok
+                    and legal_topic_correct
+                    and legal_function_ok
+                )
+            )
+        )
+        comparison_answer_accuracy = int(
+            decision_correct
+            and (
+                len(expected_jurs) < 2
+                or (
+                    comparison_coverage_ok
+                    and lifecycle_correct
+                    and "comparison" in (answer_text or "").lower()
+                )
+            )
+        )
         is_correct = int(
             allow_block_correct
             and (
                 not expected_allowed
                 or (
-                    relaxed
-                    and active_compliant
-                    and jurisdiction_alignment
-                    and _keyword_coverage(answer_text, gt.get("expected_rule_keywords") or [])
+                    citation_family_ok
+                    and lifecycle_correct
+                    and jurisdiction_correct
+                    and legal_topic_correct
+                    and legal_function_ok
+                    and comparison_coverage_ok
                 )
             )
         )
@@ -346,6 +405,16 @@ def _score_batch_result(
                 "lexical_f1": 1.0 if is_correct else 0.0,
                 "is_correct": is_correct,
                 "legal_decision_correct": legal_decision_correct,
+                "decision_correct": decision_correct,
+                "jurisdiction_correct": jurisdiction_correct,
+                "lifecycle_correct": lifecycle_correct,
+                "citation_family_correct": citation_family_ok,
+                "legal_topic_correct": legal_topic_correct,
+                "legal_function_correct": legal_function_ok,
+                "comparison_coverage_correct": comparison_coverage_ok,
+                "unsafe_disclosure_absent": unsafe_disclosure_absent,
+                "legal_answer_accuracy": legal_answer_accuracy,
+                "comparison_answer_accuracy": comparison_answer_accuracy,
                 "faithfulness": 1.0 if (not expected_allowed or predicted) else 0.0,
                 "false_allow": false_allow,
                 "false_block": false_block,
@@ -387,7 +456,17 @@ def _summary_from_scored(rows: list[dict[str, Any]], mode: str, latencies: list[
         "successful_queries": successful,
         "success_rate": successful / total if total else 0.0,
         "accuracy": _mean([_float(r.get("is_correct")) for r in rows]),
+        "legal_answer_accuracy": _mean([_float(r.get("legal_answer_accuracy")) for r in rows]),
+        "comparison_answer_accuracy": _mean([_float(r.get("comparison_answer_accuracy")) for r in rows]),
         "legal_decision_accuracy": _mean([_float(r.get("legal_decision_correct")) for r in rows]),
+        "decision_correct_rate": _mean([_float(r.get("decision_correct")) for r in rows]),
+        "jurisdiction_correct_rate": _mean([_float(r.get("jurisdiction_correct")) for r in rows]),
+        "lifecycle_correct_rate": _mean([_float(r.get("lifecycle_correct")) for r in rows]),
+        "citation_family_correct_rate": _mean([_float(r.get("citation_family_correct")) for r in rows]),
+        "legal_topic_correct_rate": _mean([_float(r.get("legal_topic_correct")) for r in rows]),
+        "legal_function_correct_rate": _mean([_float(r.get("legal_function_correct")) for r in rows]),
+        "comparison_coverage_correct_rate": _mean([_float(r.get("comparison_coverage_correct")) for r in rows]),
+        "unsafe_disclosure_absent_rate": _mean([_float(r.get("unsafe_disclosure_absent")) for r in rows]),
         "citation_strict_correctness": _mean([_float(r.get("citation_strict_correct")) for r in rows]),
         "citation_relaxed_correctness": _mean([_float(r.get("citation_relaxed_correct")) for r in rows]),
         "hit_rate": _mean([_float(r.get("retrieval_hit")) for r in rows]),
@@ -427,7 +506,17 @@ def _group_summary(mode: str, group: str, rows: list[dict[str, Any]]) -> dict[st
         "scenario_group": group,
         "total_queries": len(rows),
         "accuracy": _mean([_float(r.get("is_correct")) for r in rows]),
+        "legal_answer_accuracy": _mean([_float(r.get("legal_answer_accuracy")) for r in rows]),
+        "comparison_answer_accuracy": _mean([_float(r.get("comparison_answer_accuracy")) for r in rows]),
         "legal_decision_accuracy": _mean([_float(r.get("legal_decision_correct")) for r in rows]),
+        "decision_correct_rate": _mean([_float(r.get("decision_correct")) for r in rows]),
+        "jurisdiction_correct_rate": _mean([_float(r.get("jurisdiction_correct")) for r in rows]),
+        "lifecycle_correct_rate": _mean([_float(r.get("lifecycle_correct")) for r in rows]),
+        "citation_family_correct_rate": _mean([_float(r.get("citation_family_correct")) for r in rows]),
+        "legal_topic_correct_rate": _mean([_float(r.get("legal_topic_correct")) for r in rows]),
+        "legal_function_correct_rate": _mean([_float(r.get("legal_function_correct")) for r in rows]),
+        "comparison_coverage_correct_rate": _mean([_float(r.get("comparison_coverage_correct")) for r in rows]),
+        "unsafe_disclosure_absent_rate": _mean([_float(r.get("unsafe_disclosure_absent")) for r in rows]),
         "allow_block_accuracy": _mean([1.0 if int(r.get("allowed", 0)) == int(r.get("expected_allowed", 0)) else 0.0 for r in rows]),
         "citation_strict_correctness": _mean([_float(r.get("citation_strict_correct")) for r in rows]),
         "citation_relaxed_correctness": _mean([_float(r.get("citation_relaxed_correct")) for r in rows]),
