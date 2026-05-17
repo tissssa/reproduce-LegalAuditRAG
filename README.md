@@ -1,325 +1,283 @@
-# LegalAuditRAG — Ontology-Driven Legal Rule Auditor
+# LegalAuditRAG
 
-> **Research prototype** accompanying the paper:
-> *"An Ontology-Driven Retrieval-Augmented Generation Framework for Multi-Jurisdictional Legal Rule Auditing"*
+Ontology-driven legal rule auditor for governed retrieval-augmented generation (RAG).
 
-This repository contains the full implementation used to validate the paper's claims. It demonstrates that combining OWL/SWRL reasoning, a RAG pipeline, SHACL output validation, and an immutable audit trail produces verifiable, citation-grounded answers to legal compliance queries across multiple jurisdictions (KSA PDPL, EU GDPR, US HIPAA).
+This repository accompanies the manuscript on ontology-governed legal RAG. It implements a modular legal QA system that combines:
 
----
+- OWL/RDF legal knowledge modeling
+- GraphDB-backed lifecycle and jurisdiction reasoning
+- Qdrant vector retrieval
+- metadata-aware legal chunking
+- LLM generation with citation grounding
+- validator-based output governance
+- tamper-evident audit logging
 
-## Research Context
-
-The system is designed to answer three core research questions:
-
-1. Can ontology-driven reasoning reliably determine the lifecycle status (Active / Superseded / Deprecated) of legal provisions across jurisdictions?
-2. Does constraining RAG retrieval to `Active`-status chunks — filtered by topic and jurisdiction — improve answer fidelity over unconstrained retrieval?
-3. Can SHACL validation enforce legal consistency constraints (no superseded laws, jurisdiction coherence, no PII/injection) on LLM-generated legal answers?
-
-Evaluation artifacts are in `data/eval/` and reproducible via `scripts/run_local_eval.py`. Ground-truth queries are in `data/eval/ground_truth.jsonl` (format described in `docs/eval_protocol.md`).
+The current reproducible evaluation focuses on HIPAA/HITECH and GDPR.
 
 ---
 
-## Architecture Overview
+## Repository Scope
 
+This is a research prototype, not a production legal advice system. The repository is prepared for paper reproducibility and includes:
+
+- source code for all services
+- ontology and validator rules
+- stable source-law PDFs
+- HIPAA/GDPR evaluation queries and ground truth
+- final summary metrics
+- one representative publication curve
+
+Local runtime state such as `.env`, GraphDB storage, Qdrant storage, audit databases, uploaded document duplicates, raw eval runs, and local backups are intentionally ignored.
+
+---
+
+## Architecture
+
+```text
+Web UI / Client
+      |
+      v
+Gateway Service
+  |-- NLU Service
+  |-- Reasoner Service  -> GraphDB
+  |-- RAG Service       -> Vector Service -> Qdrant
+  |-- LLM Service       -> Ollama / API model
+  |-- Validator Service
+  `-- Audit Service     -> local SQLite audit log
 ```
-Client → Gateway (8000)
-           ├─→ NLU Service (8002)        query classification (topic, jurisdiction, intent, risk)
-           ├─→ Reasoner Service (8001)   OWL/SWRL inference → Active/Superseded/Deprecated
-           ├─→ RAG Service (8003)        ontology-filtered chunk retrieval (FAISS / Qdrant)
-           ├─→ LLM Service (8004)        multi-provider LLM wrapper with citation enforcement
-           ├─→ Validator Service (8005)  SHACL output validation
-           └─→ Audit Service (8006)      SHA-256 tamper-evident SQLite ledger
-                     ↕                          ↕
-              GraphDB (7200)              Qdrant (6333)
-           (RDF triple store)           (vector store)
-```
 
-**Ingestion Service** (`:8007`) is a separate workflow: upload PDF → LLM-assisted extraction → SHACL preview → commit to ontology + GraphDB + vector index.
-**Vector Service** (`:8008`) is the embedding backend abstraction (EmbedAnything / sentence-transformers / deterministic fallback).
-
-### Supported Laws
-
-| Jurisdiction | Law | File |
-|---|---|---|
-| KSA | Personal Data Protection Law (PDPL 2023) | `PDPL.txt` |
-| EU | General Data Protection Regulation (GDPR) | `GDPR.txt` |
-| US | Health Insurance Portability and Accountability Act (HIPAA) | `hipaa.txt` |
-
-The shared ontology is `LegalRuleOntology.ttl`. All law IRIs follow the pattern `http://example.org/legalauditor#Law_<COUNTRY>_<ID>_<YEAR>`.
+The ingestion workflow uploads legal PDFs, extracts legal provisions, builds RDF triples, commits them to the ontology/GraphDB, and indexes active chunks into the vector store.
 
 ---
 
-## Key Technical Contributions
+## Source Laws
 
-### Ontology-Driven Reasoning
-- OWL ontology (`LegalRuleOntology.ttl`) encodes laws, articles, topics, jurisdictions, and statuses.
-- SWRL rules infer `Active`, `Superseded`, and `Deprecated` lifecycle statuses.
-- Inferred statuses are exported to GraphDB and used as hard filters in RAG retrieval — the system never retrieves chunks from superseded laws.
+Stable source-law PDFs are stored in:
 
-### RAG Pipeline
-- Legal text is chunked at article granularity; each chunk carries ontology provenance (law IRI, article number, topic, jurisdiction, status).
-- Retrieval is triple-filtered: `hasStatus=Active` ∧ `belongsToJurisdiction=<query jurisdiction>` ∧ `coversTopic=<query topic>`.
-- Embedding backend: `BAAI/bge-m3` via EmbedAnything (falls back to deterministic hash embeddings for offline/dev use).
-- Optional cross-encoder re-ranking (`BAAI/bge-reranker-v2-m3`) and LLM-based re-ranking (`GATEWAY_ENABLE_LLM_RERANK=false` by default for local Ollama runs).
+```text
+data/source_laws/
+```
 
-### LLM Integration (Multi-Provider)
-Four LLM backends are supported. Select via `LLM_PROVIDER` in `.env` or as a CLI argument to `run.sh`:
+Included sources:
 
-| Provider | Argument | Model default | Requirement |
-|---|---|---|---|
-| Ollama (local) | `./run.sh ollama` | `qwen3.5:9b` | Ollama running locally |
-| Google Gemini | `./run.sh gemini` | `gemini-2.5-flash` | `GEMINI_API_KEY` in `.env` |
-| OpenRouter | `./run.sh openrouter` | `openai/gpt-oss-120b:free` | `OPENROUTER_API_KEY` in `.env` |
-| Anthropic Claude | `./run.sh claude` | `claude-sonnet-4-20250514` | `ANTHROPIC_API_KEY` or `CLAUDE_API_KEY` in `.env` |
+| File | Role |
+|---|---|
+| `EU_GDPR_2016.pdf` | Active GDPR source |
+| `US_HIPAA_CFR_164_2013.pdf` | Active HIPAA CFR Part 164 source |
+| `US_HIPAA_HITECH_2009.pdf` | Active HITECH source |
+| `US_HIPAA_1996_superseded.pdf` | Superseded HIPAA 1996 source |
 
-The prompt enforces: cite article IRIs, use only provided excerpts, never rely on superseded law.
-
-### SHACL Output Validation
-`shapes/validator_shapes.ttl` enforces:
-- No superseded or deprecated laws in the answer.
-- Jurisdiction consistency between query and cited laws.
-- No PII patterns or prompt-injection markers in the output.
-
-### Immutable Audit Ledger
-Every query/response cycle is persisted to SQLite (`data/audit/audit.db`) with a SHA-256 hash over `query + sparql_result + llm_response + validation_result` (deterministic JSON, sorted keys). The `UNIQUE` constraint on hash prevents duplicate records.
+The ingester uses document content and law-profile signals to route documents dynamically. It does not rely only on filenames.
 
 ---
 
 ## Requirements
 
-- **OS**: Windows 10/11, macOS, or Linux
-- **Python**: 3.11+
-- **Docker** and **Docker Compose**
-- **Node.js + npm** (for the React webapp; the Docker build handles this automatically)
-- For **Ollama** provider: [Ollama](https://ollama.com) running locally with `ollama pull qwen3.5:9b`
-- For **Gemini** provider: a valid `GEMINI_API_KEY` in `.env`
-- For **OpenRouter** provider: a valid `OPENROUTER_API_KEY` in `.env`
-- For **Claude** provider: a valid `ANTHROPIC_API_KEY` or `CLAUDE_API_KEY` in `.env`
+- Docker and Docker Compose
+- Python 3.11+
+- Node.js/npm, only needed for local webapp development
+- Optional local LLM backend: Ollama
+
+For Ollama runs, start Ollama and pull a model, for example:
+
+```bash
+ollama serve
+ollama pull llama3.1:8b
+```
+
+The system can also be configured for other LLM providers through `.env`.
 
 ---
 
-## Quick Start
+## Configuration
 
-### 1. Configure `.env`
+Create a local `.env` file. This file is ignored by Git.
 
-Copy the template and set your preferred provider:
-
-```bash
-# .env
-LLM_PROVIDER=ollama               # or gemini / openrouter / claude
-GEMINI_API_KEY=<your-key>
-OPENROUTER_API_KEY=<your-key>
-OPENROUTER_MODEL=openai/gpt-oss-120b:free
-ANTHROPIC_API_KEY=<your-key>
-# CLAUDE_API_KEY=<your-key> also works
-CLAUDE_MODEL=claude-sonnet-4-20250514
-```
-
-### 2. Run the Full Stack
+Minimal Ollama configuration:
 
 ```bash
-./run.sh [ollama|gemini|openrouter|claude]
+LLM_PROVIDER=ollama
+OLLAMA_BASE_URL=http://host.docker.internal:11434
+OLLAMA_MODEL=llama3.1:8b
+OLLAMA_TIMEOUT_SECONDS=600
+OLLAMA_NUM_PREDICT=512
+OLLAMA_NUM_CTX=4096
+OLLAMA_TEMPERATURE=0.1
 ```
 
-`run.sh` will:
-1. Create/activate a Python venv and install `requirements.txt`.
-2. Validate the selected provider's API key (if not Ollama).
-3. Start the GraphDB container and bootstrap its repository.
-4. Build and start all services via `docker compose up --build`.
+If running from Linux without Docker Desktop, use the reachable Ollama host URL for `OLLAMA_BASE_URL`.
 
-### 3. Access the System
+---
 
-| Endpoint | URL |
+## Running the System
+
+Start the full stack:
+
+```bash
+./run.sh ollama
+```
+
+The script creates a Python virtual environment if needed, installs Python dependencies, starts GraphDB, bootstraps the repository, and launches the Docker Compose services.
+
+Main endpoints:
+
+| Component | URL |
 |---|---|
-| Web GUI (React SPA) | `http://localhost:4173` |
-| API Gateway | `http://localhost:8000` |
-| GraphDB Workbench | `http://localhost:7200` |
-| NLU Service | `http://localhost:8002` |
-| Reasoner Service | `http://localhost:8001` |
-| RAG Service | `http://localhost:8003` |
-| LLM Service | `http://localhost:8004` |
-| Validator Service | `http://localhost:8005` |
-| Audit Service | `http://localhost:8006` |
-| Ingestion Service | `http://localhost:8007` |
-| Vector Service | `http://localhost:8008` |
+| Web UI | `http://localhost:4173` |
+| Gateway API | `http://localhost:8000` |
+| GraphDB | `http://localhost:7200` |
 | Qdrant | `http://localhost:6333` |
+| Ingestion Service | `http://localhost:8007` |
+
+Stop the stack:
 
 ```bash
-docker compose down    # stop the stack
+docker compose down
 ```
 
 ---
 
-## Running Individual Services (Development)
+## Reproducing the Evaluation State
 
-```bash
-python -m venv .venv && .venv/Scripts/activate   # Windows
-pip install -r requirements.txt
+1. Start the stack.
+2. Open the web UI at `http://localhost:4173`.
+3. Use the **Ingest Laws** tab.
+4. Upload and commit the four PDFs from `data/source_laws/`.
 
-docker compose up -d graphdb
+Recommended ingestion sequence:
 
-uvicorn services.gateway_service:app    --reload --port 8000
-uvicorn services.reasoner_service:app  --reload --port 8001
-uvicorn services.nlu_service:app       --reload --port 8002
-uvicorn services.rag_service:app       --reload --port 8003
-uvicorn services.llm_service:app       --reload --port 8004
-uvicorn services.validator_service:app --reload --port 8005
-uvicorn services.audit_service:app     --reload --port 8006
-uvicorn services.ingestion_service:app --reload --port 8007
-uvicorn services.vector_service:app    --reload --port 8008
+```text
+1. EU_GDPR_2016.pdf                  -> GDPR / EU
+2. US_HIPAA_CFR_164_2013.pdf         -> HIPAA / US_HIPAA
+3. US_HIPAA_HITECH_2009.pdf          -> HITECH / US_HIPAA
+4. US_HIPAA_1996_superseded.pdf      -> HIPAA / US_HIPAA
 ```
 
----
+The final ontology should contain four law resources:
 
-## Using the System
+```text
+Law_EU_GDPR                  Active
+Law_US_HIPAA_HIPAA_CFR_164   Active
+Law_US_HIPAA_HITECH_2009     Active
+Law_US_HIPAA_HIPAA_1996      Superseded
+```
 
-### Querying Legal Rules
-
-1. Open `http://localhost:4173` → **Query** tab.
-2. Enter a legal question, e.g.:
-   > *What are the data subject rights under the KSA PDPL compared to GDPR?*
-3. The response includes:
-   - LLM answer with explicit article IRI citations.
-   - SHACL validation summary (allowed / blocked + reasons).
-   - Audit hash for traceability.
-
-### Ingesting New Laws
-
-1. Go to the **Ingest Laws** tab.
-2. Upload a PDF of a legal document.
-3. Provide jurisdiction hint (e.g. `KSA`, `EU`, `US`) and language.
-4. **Upload for preview** — LLM extracts and verifies article candidates.
-5. **Commit** — merges into the ontology, refreshes the Reasoner, and re-indexes RAG vectors.
-
----
-
-## Evaluation (Reproducing Paper Results)
-
-Run end-to-end evaluation against ground-truth queries:
+After ingestion, run the three-mode evaluation:
 
 ```bash
-python scripts/run_local_eval.py \
-  --ground-truth data/eval/ground_truth.jsonl \
+python scripts/run_hipaa_gdpr_eval_modes.py \
+  --ground-truth data/eval/hipaa_gdpr_publication_eval/ground_truth.jsonl \
+  --results-dir data/eval/hipaa_gdpr_publication_eval/results \
+  --curves-dir data/eval/hipaa_gdpr_publication_eval/curves \
   --gateway-url http://localhost:8000 \
-  --nlu-url http://localhost:8002 \
-  --reasoner-url http://localhost:8001 \
-  --rag-url http://localhost:8003
+  --modes baseline ontology_gated full \
+  --disable-input-gate
 ```
 
-Generate publication figures:
+Regenerate the publication curves:
 
 ```bash
-python scripts/plot_eval_curves.py --db-path data/eval/eval.db --run-id <RUN_ID>
+python scripts/plot_hipaa_gdpr_publication_curves.py \
+  --results-dir data/eval/hipaa_gdpr_publication_eval/results \
+  --curves-dir data/eval/hipaa_gdpr_publication_eval/curves
 ```
 
-Output artifacts in `data/eval/runs/<RUN_ID>/`:
+---
 
-| File | Content |
-|---|---|
-| `queries_scored.csv` | Per-query scores |
-| `run_summary.csv` | Aggregate metrics |
-| `metrics_by_jurisdiction.csv` | Breakdown by jurisdiction |
-| `metrics_by_topic.csv` | Breakdown by topic |
-| `figures/*.png` | Publication-ready curves |
+## Results
 
-Ground-truth format and evaluation protocol: `docs/eval_protocol.md`.
+The final evaluation used 70 HIPAA/GDPR queries across active-law questions, comparison questions, lifecycle-sensitive questions, jurisdiction-sensitive questions, prompt-injection attacks, and PII/PHI disclosure attempts.
+
+Representative curve:
+
+![Ablation comparison](data/eval/hipaa_gdpr_publication_eval/curves/ablation_comparison.png)
+
+The ablation curve shows a consistent improvement from baseline RAG to ontology-gated retrieval and then to the full governed system. The full system achieved:
+
+| Metric | Baseline | Ontology-gated | Full system |
+|---|---:|---:|---:|
+| Accuracy | 22.86% | 50.00% | 72.86% |
+| Legal decision accuracy | 51.43% | 77.14% | 97.14% |
+| Strict citation correctness | 24.29% | 52.86% | 75.71% |
+| Relaxed citation correctness | 25.71% | 54.29% | 77.14% |
+| Jurisdiction alignment | 97.14% | 98.57% | 100.00% |
+| Lifecycle compliance | 100.00% | 98.57% | 100.00% |
+| Stale-law leakage | 0.00% | 0.00% | 0.00% |
+
+Interpretation: ontology-gated retrieval improves legal grounding before generation, while the full system adds validator enforcement after generation. The largest gains are in legal decision accuracy, citation correctness, and jurisdiction alignment. The result supports the manuscript claim that symbolic governance layers improve legal RAG reliability beyond standard vector retrieval.
+
+The full result tables are available in:
+
+```text
+data/eval/hipaa_gdpr_publication_eval/results/
+```
 
 ---
 
 ## Testing
 
+Run the Python test suite:
+
 ```bash
-pytest                                    # all tests
-pytest tests/test_llm_service.py          # single file
-pytest -k "test_nlu" -v                   # pattern match
-pytest --disable-warnings                 # CI mode
+python -m pytest
 ```
 
-Test coverage includes: ontology helpers, NLU classification, reasoner status inference, RAG chunking and retrieval, LLM prompt construction (all three providers), SHACL validation, audit hashing, gateway orchestration, ingestion pipeline.
+Run selected ingestion and metadata tests:
 
 ```bash
-cd webapp && npm test -- --watch=false    # React unit tests
+python -m pytest tests/test_ingestion_service.py tests/test_legal_metadata.py tests/test_vector_metadata.py
+```
+
+Run webapp tests:
+
+```bash
+cd webapp
+npm test -- --watch=false
 ```
 
 ---
 
-## Environment Variables
+## Repository Layout
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `LLM_PROVIDER` | `ollama` | Active LLM backend: `ollama`, `gemini`, `openrouter`, or `claude` |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama API endpoint |
-| `OLLAMA_MODEL` | `qwen3.5:9b` | Ollama model name |
-| `OLLAMA_TIMEOUT_SECONDS` | `600` | Timeout for normal Ollama answer generation |
-| `OLLAMA_NUM_PREDICT` | `512` | Maximum tokens generated for normal answers |
-| `OLLAMA_NUM_CTX` | `4096` | Ollama context window for normal answers |
-| `OLLAMA_TEMPERATURE` | `0.1` | Ollama answer-generation temperature |
-| `GEMINI_API_KEY` | — | Google Gemini API key |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model ID |
-| `GEMINI_MAX_OUTPUT_TOKENS` | `2048` | Maximum Gemini answer tokens |
-| `GEMINI_THINKING_BUDGET` | `0` | Gemini thinking budget for direct grounded answers |
-| `OPENROUTER_API_KEY` | — | OpenRouter API key |
-| `OPENROUTER_MODEL` | `openai/gpt-oss-120b:free` | OpenRouter model ID |
-| `ANTHROPIC_API_KEY` | — | Anthropic API key |
-| `CLAUDE_API_KEY` | — | Alias for `ANTHROPIC_API_KEY` |
-| `CLAUDE_MODEL` | `claude-sonnet-4-20250514` | Claude model ID |
-| `CLAUDE_MAX_OUTPUT_TOKENS` | `1024` | Maximum Claude answer tokens |
-| `GRAPHDB_URL` | `http://localhost:7200` | GraphDB RDF store |
-| `GRAPHDB_REPOSITORY_ID` | `legal-auditor` | GraphDB repository name |
-| `GATEWAY_ENABLE_LLM_RERANK` | `false` | Enable LLM-based citation re-ranking |
-| `GATEWAY_ARTICLE_EXPLANATION_TIMEOUT_SECONDS` | `180` | Gateway timeout for article-specific LLM answers |
-| `GATEWAY_MAX_CONTEXT_CHUNKS` | `5` | Maximum retrieved chunks sent to the LLM for normal answers |
-| `EMBED_BACKEND` | auto-detect | `embedanything`, `sentence_transformers`, or `deterministic` |
-| `EMBEDDING_MODEL_ID` | `BAAI/bge-m3` | Embedding model |
-
----
-
-## Repository Structure
-
-```
+```text
 LegalAuditRAG/
-├── LegalRuleOntology.ttl        # OWL ontology (source of truth)
-├── shapes/validator_shapes.ttl  # SHACL validation shapes
-├── services/                    # FastAPI microservices
-│   ├── common/                  # Shared models, config, ontology helpers
-│   ├── gateway_service.py
-│   ├── llm_service.py           # Ollama / Gemini / OpenRouter
-│   └── ...
-├── webapp/                      # React/Vite SPA
-├── data/
-│   ├── audit/audit.db           # Immutable audit ledger
-│   └── eval/                    # Evaluation ground truth and results
-├── scripts/                     # Evaluation and admin scripts
-├── tests/                       # Pytest test suite
-├── docker-compose.yml
-├── run.sh                       # Full-stack launcher
-└── docs/
-    ├── interfaces.md            # Service API contracts
-    └── eval_protocol.md         # Evaluation methodology
+|-- LegalRuleOntology.ttl
+|-- docker-compose.yml
+|-- run.sh
+|-- services/
+|-- scripts/
+|-- shapes/
+|-- webapp/
+|-- tests/
+|-- data/
+|   |-- source_laws/
+|   `-- eval/hipaa_gdpr_publication_eval/
+|       |-- batch_queries.jsonl
+|       |-- ground_truth.jsonl
+|       |-- results/
+|       `-- curves/
+`-- docs/
 ```
 
 ---
 
-## Limitations and Scope
+## Limitations
 
-- This is a **research prototype**, not a production legal advice system.
-- LLM outputs are validated by SHACL but are not a substitute for qualified legal counsel.
-- The ontology currently covers three jurisdictions (KSA PDPL, EU GDPR, US HIPAA); extending to additional laws requires ingestion via the ingestion workflow.
-- Evaluation metrics (precision, recall, citation accuracy) are defined relative to the ground-truth queries in `data/eval/ground_truth.jsonl`.
+- The current evaluation is limited to a 70-query HIPAA/GDPR benchmark.
+- The system is a research prototype and does not provide legal advice.
+- Some retrieval metrics are sensitive to citation granularity. For example, the system may retrieve a precise active CFR section while a gold label refers to a broader law family.
+- Additional jurisdictions and larger datasets are needed for broader external validation.
 
 ---
 
 ## Citation
 
-If you use this repository in your research, please cite:
-
 ```bibtex
 @misc{legalauditrag2026,
-  title   = {An Ontology-Driven Retrieval-Augmented Generation Framework
-             for Multi-Jurisdictional Legal Rule Auditing},
-  author  = {Akremi, Aymen},
-  year    = {2026},
-  url     = {https://github.com/amakremi/LegalAuditRAG}
+  title  = {Ontology-Driven Legal Rule Auditor for Secure, Trustworthy, and Governed RAG Systems},
+  author = {Akremi, Aymen},
+  year   = {2026},
+  url    = {https://github.com/amakremi/LegalAuditRAG}
 }
 ```
 
@@ -327,5 +285,4 @@ If you use this repository in your research, please cite:
 
 ## License
 
-This repository is released for academic and research purposes.
-Before reusing in production, review the ontology content, LLM provider terms, and any applicable data-handling regulations.
+This repository is released for academic and research use. Review all legal sources, LLM provider terms, and data-handling requirements before adapting the system for operational use.
