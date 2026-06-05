@@ -261,15 +261,6 @@ LegalAuditRAG/
 
 ---
 
-## Limitations
-
-- The current evaluation is limited to a 70-query HIPAA/GDPR benchmark.
-- The system is a research prototype and does not provide legal advice.
-- Some retrieval metrics are sensitive to citation granularity. For example, the system may retrieve a precise active CFR section while a gold label refers to a broader law family.
-- Additional jurisdictions and larger datasets are needed for broader external validation.
-
----
-
 ## License
 
 This repository is released for academic and research use. Review all legal sources, LLM provider terms, and data-handling requirements before adapting the system for operational use.
