@@ -270,19 +270,6 @@ LegalAuditRAG/
 
 ---
 
-## Citation
-
-```bibtex
-@misc{legalauditrag2026,
-  title  = {Ontology-Driven Legal Rule Auditor for Secure, Trustworthy, and Governed RAG Systems},
-  author = {Akremi, Aymen},
-  year   = {2026},
-  url    = {https://github.com/amakremi/LegalAuditRAG}
-}
-```
-
----
-
 ## License
 
 This repository is released for academic and research use. Review all legal sources, LLM provider terms, and data-handling requirements before adapting the system for operational use.
