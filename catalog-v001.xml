@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog" prefer="system">
+  <uri name="http://data.europa.eu/eli/ontology" uri="vendor/ontologies/eli.owl"/>
+  <uri name="http://www.estrellaproject.org/lkif-core/lkif-core.owl" uri="vendor/ontologies/lkif-core.owl"/>
+  <uri name="http://www.w3.org/2004/02/skos/core" uri="vendor/ontologies/skos.rdf"/>
+  <rewriteURI uriStartString="http://www.estrellaproject.org/lkif-core/" rewritePrefix="vendor/ontologies/"/>
+</catalog>
