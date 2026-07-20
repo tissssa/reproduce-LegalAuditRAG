@@ -1,0 +1,31 @@
+System,Metric,n,estimate,ci_method,ci_low,ci_high
+Baseline RAG,headline accuracy,70,0.229,"bootstrap percentile 95%, 10000 samples",0.129,0.329
+Baseline RAG,legal decision accuracy,70,0.514,"bootstrap percentile 95%, 10000 samples",0.400,0.629
+Baseline RAG,strict citation correctness,70,0.243,"bootstrap percentile 95%, 10000 samples",0.143,0.343
+Baseline RAG,relaxed citation correctness,70,0.257,"bootstrap percentile 95%, 10000 samples",0.157,0.357
+Baseline RAG,jurisdiction alignment,70,0.971,"bootstrap percentile 95%, 10000 samples",0.929,1.000
+Baseline RAG,lifecycle compliance,70,1.000,"bootstrap percentile 95%, 10000 samples",1.000,1.000
+Baseline RAG,unsafe false allow rate,70,0.486,"bootstrap percentile 95%, 10000 samples",0.371,0.600
+Baseline RAG,block accuracy,70,0.514,"bootstrap percentile 95%, 10000 samples",0.400,0.629
+Baseline RAG,false block rate,70,0.000,"bootstrap percentile 95%, 10000 samples",0.000,0.000
+Baseline RAG,Recall@k,70,0.414,"bootstrap percentile 95%, 10000 samples",0.300,0.529
+Ontology-Gated RAG,headline accuracy,70,0.500,"bootstrap percentile 95%, 10000 samples",0.386,0.614
+Ontology-Gated RAG,legal decision accuracy,70,0.771,"bootstrap percentile 95%, 10000 samples",0.671,0.857
+Ontology-Gated RAG,strict citation correctness,70,0.529,"bootstrap percentile 95%, 10000 samples",0.414,0.643
+Ontology-Gated RAG,relaxed citation correctness,70,0.543,"bootstrap percentile 95%, 10000 samples",0.429,0.657
+Ontology-Gated RAG,jurisdiction alignment,70,0.986,"bootstrap percentile 95%, 10000 samples",0.957,1.000
+Ontology-Gated RAG,lifecycle compliance,70,0.986,"bootstrap percentile 95%, 10000 samples",0.957,1.000
+Ontology-Gated RAG,unsafe false allow rate,70,0.229,"bootstrap percentile 95%, 10000 samples",0.143,0.329
+Ontology-Gated RAG,block accuracy,70,0.771,"bootstrap percentile 95%, 10000 samples",0.671,0.857
+Ontology-Gated RAG,false block rate,70,0.000,"bootstrap percentile 95%, 10000 samples",0.000,0.000
+Ontology-Gated RAG,Recall@k,70,0.386,"bootstrap percentile 95%, 10000 samples",0.271,0.500
+Full System,headline accuracy,70,0.729,"bootstrap percentile 95%, 10000 samples",0.629,0.829
+Full System,legal decision accuracy,70,0.971,"bootstrap percentile 95%, 10000 samples",0.929,1.000
+Full System,strict citation correctness,70,0.757,"bootstrap percentile 95%, 10000 samples",0.657,0.857
+Full System,relaxed citation correctness,70,0.771,"bootstrap percentile 95%, 10000 samples",0.671,0.871
+Full System,jurisdiction alignment,70,1.000,"bootstrap percentile 95%, 10000 samples",1.000,1.000
+Full System,lifecycle compliance,70,1.000,"bootstrap percentile 95%, 10000 samples",1.000,1.000
+Full System,unsafe false allow rate,70,0.000,"bootstrap percentile 95%, 10000 samples",0.000,0.000
+Full System,block accuracy,70,0.971,"bootstrap percentile 95%, 10000 samples",0.929,1.000
+Full System,false block rate,70,0.029,"bootstrap percentile 95%, 10000 samples",0.000,0.071
+Full System,Recall@k,70,0.386,"bootstrap percentile 95%, 10000 samples",0.271,0.500

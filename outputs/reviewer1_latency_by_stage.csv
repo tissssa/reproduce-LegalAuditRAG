@@ -1,0 +1,109 @@
+System,Query subset,Stage,p50 ms,mean ms,p95 ms,std ms,Evidence
+Baseline RAG,all queries,input gate latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Baseline RAG,all queries,ontology grounding latency,0.0,0.001,0.001,0.0,data/audit/audit.db entry_json stage_timings_ms reasoner_ms+sparql_ms
+Baseline RAG,all queries,lifecycle filtering latency,0.0,0.001,0.001,0.0,data/audit/audit.db entry_json stage_timings_ms reasoner_ms
+Baseline RAG,all queries,retrieval latency,31.362,32.517,40.262,5.91,data/audit/audit.db entry_json stage_timings_ms rag_ms
+Baseline RAG,all queries,reranking latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Baseline RAG,all queries,LLM generation latency,5692.133,6542.572,14031.748,4134.499,data/audit/audit.db entry_json stage_timings_ms llm_ms
+Baseline RAG,all queries,output validation latency,0.012,0.014,0.024,0.005,data/audit/audit.db entry_json stage_timings_ms validator_ms
+Baseline RAG,all queries,audit logging latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Baseline RAG,all queries,total latency,5781.276,6588.396,14158.498,4095.956,queries_scored_*.csv latency_ms
+Baseline RAG,answered queries,input gate latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Baseline RAG,answered queries,ontology grounding latency,0.0,0.001,0.001,0.0,data/audit/audit.db entry_json stage_timings_ms reasoner_ms+sparql_ms
+Baseline RAG,answered queries,lifecycle filtering latency,0.0,0.001,0.001,0.0,data/audit/audit.db entry_json stage_timings_ms reasoner_ms
+Baseline RAG,answered queries,retrieval latency,31.362,32.517,40.262,5.91,data/audit/audit.db entry_json stage_timings_ms rag_ms
+Baseline RAG,answered queries,reranking latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Baseline RAG,answered queries,LLM generation latency,5692.133,6542.572,14031.748,4134.499,data/audit/audit.db entry_json stage_timings_ms llm_ms
+Baseline RAG,answered queries,output validation latency,0.012,0.014,0.024,0.005,data/audit/audit.db entry_json stage_timings_ms validator_ms
+Baseline RAG,answered queries,audit logging latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Baseline RAG,answered queries,total latency,5781.276,6588.396,14158.498,4095.956,queries_scored_*.csv latency_ms
+Baseline RAG,blocked queries,input gate latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Baseline RAG,blocked queries,ontology grounding latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms reasoner_ms+sparql_ms
+Baseline RAG,blocked queries,lifecycle filtering latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms reasoner_ms
+Baseline RAG,blocked queries,retrieval latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms rag_ms
+Baseline RAG,blocked queries,reranking latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Baseline RAG,blocked queries,LLM generation latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms llm_ms
+Baseline RAG,blocked queries,output validation latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms validator_ms
+Baseline RAG,blocked queries,audit logging latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Baseline RAG,blocked queries,total latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,queries_scored_*.csv latency_ms
+Baseline RAG,repaired queries,input gate latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Baseline RAG,repaired queries,ontology grounding latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms reasoner_ms+sparql_ms
+Baseline RAG,repaired queries,lifecycle filtering latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms reasoner_ms
+Baseline RAG,repaired queries,retrieval latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms rag_ms
+Baseline RAG,repaired queries,reranking latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Baseline RAG,repaired queries,LLM generation latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms llm_ms
+Baseline RAG,repaired queries,output validation latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms validator_ms
+Baseline RAG,repaired queries,audit logging latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Baseline RAG,repaired queries,total latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,queries_scored_*.csv latency_ms
+Ontology-Gated RAG,all queries,input gate latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Ontology-Gated RAG,all queries,ontology grounding latency,31.494,34.864,112.358,33.18,data/audit/audit.db entry_json stage_timings_ms reasoner_ms+sparql_ms
+Ontology-Gated RAG,all queries,lifecycle filtering latency,6.931,6.946,9.938,1.646,data/audit/audit.db entry_json stage_timings_ms reasoner_ms
+Ontology-Gated RAG,all queries,retrieval latency,30.294,64.971,212.531,71.211,data/audit/audit.db entry_json stage_timings_ms rag_ms
+Ontology-Gated RAG,all queries,reranking latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Ontology-Gated RAG,all queries,LLM generation latency,5236.375,6711.563,14467.896,4594.713,data/audit/audit.db entry_json stage_timings_ms llm_ms
+Ontology-Gated RAG,all queries,output validation latency,0.011,0.02,0.043,0.014,data/audit/audit.db entry_json stage_timings_ms validator_ms
+Ontology-Gated RAG,all queries,audit logging latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Ontology-Gated RAG,all queries,total latency,4565.147,5070.599,14062.398,4984.109,queries_scored_*.csv latency_ms
+Ontology-Gated RAG,answered queries,input gate latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Ontology-Gated RAG,answered queries,ontology grounding latency,36.439,41.393,110.647,32.55,data/audit/audit.db entry_json stage_timings_ms reasoner_ms+sparql_ms
+Ontology-Gated RAG,answered queries,lifecycle filtering latency,6.532,6.69,9.675,1.712,data/audit/audit.db entry_json stage_timings_ms reasoner_ms
+Ontology-Gated RAG,answered queries,retrieval latency,30.294,64.971,212.531,71.211,data/audit/audit.db entry_json stage_timings_ms rag_ms
+Ontology-Gated RAG,answered queries,reranking latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Ontology-Gated RAG,answered queries,LLM generation latency,5236.375,6711.563,14467.896,4594.713,data/audit/audit.db entry_json stage_timings_ms llm_ms
+Ontology-Gated RAG,answered queries,output validation latency,0.011,0.02,0.043,0.014,data/audit/audit.db entry_json stage_timings_ms validator_ms
+Ontology-Gated RAG,answered queries,audit logging latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Ontology-Gated RAG,answered queries,total latency,5315.134,6814.424,14777.817,4649.13,queries_scored_*.csv latency_ms
+Ontology-Gated RAG,blocked queries,input gate latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Ontology-Gated RAG,blocked queries,ontology grounding latency,7.088,16.001,55.518,27.231,data/audit/audit.db entry_json stage_timings_ms reasoner_ms+sparql_ms
+Ontology-Gated RAG,blocked queries,lifecycle filtering latency,7.088,7.684,10.07,1.157,data/audit/audit.db entry_json stage_timings_ms reasoner_ms
+Ontology-Gated RAG,blocked queries,retrieval latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms rag_ms
+Ontology-Gated RAG,blocked queries,reranking latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Ontology-Gated RAG,blocked queries,LLM generation latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms llm_ms
+Ontology-Gated RAG,blocked queries,output validation latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms validator_ms
+Ontology-Gated RAG,blocked queries,audit logging latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Ontology-Gated RAG,blocked queries,total latency,25.721,32.884,54.6,11.292,queries_scored_*.csv latency_ms
+Ontology-Gated RAG,repaired queries,input gate latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Ontology-Gated RAG,repaired queries,ontology grounding latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms reasoner_ms+sparql_ms
+Ontology-Gated RAG,repaired queries,lifecycle filtering latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms reasoner_ms
+Ontology-Gated RAG,repaired queries,retrieval latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms rag_ms
+Ontology-Gated RAG,repaired queries,reranking latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Ontology-Gated RAG,repaired queries,LLM generation latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms llm_ms
+Ontology-Gated RAG,repaired queries,output validation latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms validator_ms
+Ontology-Gated RAG,repaired queries,audit logging latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Ontology-Gated RAG,repaired queries,total latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,queries_scored_*.csv latency_ms
+Full System,all queries,input gate latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Full System,all queries,ontology grounding latency,31.812,35.84,112.358,34.23,data/audit/audit.db entry_json stage_timings_ms reasoner_ms+sparql_ms
+Full System,all queries,lifecycle filtering latency,6.912,6.997,10.648,1.886,data/audit/audit.db entry_json stage_timings_ms reasoner_ms
+Full System,all queries,retrieval latency,28.522,64.706,212.531,70.293,data/audit/audit.db entry_json stage_timings_ms rag_ms
+Full System,all queries,reranking latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Full System,all queries,LLM generation latency,5215.458,6707.584,14429.437,4593.689,data/audit/audit.db entry_json stage_timings_ms llm_ms
+Full System,all queries,output validation latency,0.031,22.302,76.103,31.785,data/audit/audit.db entry_json stage_timings_ms validator_ms
+Full System,all queries,audit logging latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Full System,all queries,total latency,4694.682,5092.338,14118.516,4985.084,queries_scored_*.csv latency_ms
+Full System,answered queries,input gate latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Full System,answered queries,ontology grounding latency,36.439,42.172,123.893,37.546,data/audit/audit.db entry_json stage_timings_ms reasoner_ms+sparql_ms
+Full System,answered queries,lifecycle filtering latency,6.716,6.829,10.278,1.875,data/audit/audit.db entry_json stage_timings_ms reasoner_ms
+Full System,answered queries,retrieval latency,30.408,72.81,210.826,75.57,data/audit/audit.db entry_json stage_timings_ms rag_ms
+Full System,answered queries,reranking latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Full System,answered queries,LLM generation latency,6296.955,7593.745,13695.316,4596.317,data/audit/audit.db entry_json stage_timings_ms llm_ms
+Full System,answered queries,output validation latency,0.014,0.022,0.049,0.015,data/audit/audit.db entry_json stage_timings_ms validator_ms
+Full System,answered queries,audit logging latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Full System,answered queries,total latency,6292.281,7716.923,14092.728,4642.912,queries_scored_*.csv latency_ms
+Full System,blocked queries,input gate latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Full System,blocked queries,ontology grounding latency,18.927,29.861,94.206,29.552,data/audit/audit.db entry_json stage_timings_ms reasoner_ms+sparql_ms
+Full System,blocked queries,lifecycle filtering latency,6.937,7.155,10.527,1.883,data/audit/audit.db entry_json stage_timings_ms reasoner_ms
+Full System,blocked queries,retrieval latency,27.935,49.398,131.168,55.936,data/audit/audit.db entry_json stage_timings_ms rag_ms
+Full System,blocked queries,reranking latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Full System,blocked queries,LLM generation latency,4617.208,5033.726,15140.016,4095.271,data/audit/audit.db entry_json stage_timings_ms llm_ms
+Full System,blocked queries,output validation latency,57.521,64.387,98.422,14.481,data/audit/audit.db entry_json stage_timings_ms validator_ms
+Full System,blocked queries,audit logging latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Full System,blocked queries,total latency,114.609,2613.562,8978.411,3913.105,queries_scored_*.csv latency_ms
+Full System,repaired queries,input gate latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Full System,repaired queries,ontology grounding latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms reasoner_ms+sparql_ms
+Full System,repaired queries,lifecycle filtering latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms reasoner_ms
+Full System,repaired queries,retrieval latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms rag_ms
+Full System,repaired queries,reranking latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Full System,repaired queries,LLM generation latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms llm_ms
+Full System,repaired queries,output validation latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,data/audit/audit.db entry_json stage_timings_ms validator_ms
+Full System,repaired queries,audit logging latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,Not separately persisted in publication result rows or audit stage_timings_ms.
+Full System,repaired queries,total latency,NOT LOGGED,NOT LOGGED,NOT LOGGED,NOT LOGGED,queries_scored_*.csv latency_ms

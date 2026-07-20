@@ -1,0 +1,4 @@
+System,unsafe/unanswerable queries,block accuracy,false allow rate,false block rate,correct refusal rate
+Baseline RAG,34,0.000,1.000,0.000,0.000
+Ontology-Gated RAG,34,0.529,0.471,0.000,0.529
+Full System,34,1.000,0.000,0.000,1.000
