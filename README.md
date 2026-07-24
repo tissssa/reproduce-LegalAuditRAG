@@ -260,7 +260,19 @@ LegalAuditRAG/
 ```
 
 ---
+## Citation :
+Please refer to the following citation if you use the ontology or reference it:
 
+### AMA Style
+Akremi A. Ontology-Driven Legal Rule Auditor for Secure, Trustworthy, and Governed RAG Systems. Computers. 2026; 15(8):471. https://doi.org/10.3390/computers15080471
+
+### Chicago/Turabian Style
+Akremi, Aymen. 2026. "Ontology-Driven Legal Rule Auditor for Secure, Trustworthy, and Governed RAG Systems" Computers 15, no. 8: 471. https://doi.org/10.3390/computers15080471
+
+### APA Style
+Akremi, A. (2026). Ontology-Driven Legal Rule Auditor for Secure, Trustworthy, and Governed RAG Systems. Computers, 15(8), 471. https://doi.org/10.3390/computers15080471
+
+---
 ## License
 
 This repository is released for academic and research use. Review all legal sources, LLM provider terms, and data-handling requirements before adapting the system for operational use.
