@@ -85,7 +85,20 @@ ollama serve
 ollama pull llama3.1:8b
 ```
 
-The system can also be configured for other LLM providers through `.env`.
+On Windows, install Ollama with the official installer from
+[ollama.com/download/windows](https://ollama.com/download/windows), then close
+and reopen PowerShell so the `ollama` command is available on `PATH`. Verify the
+installation and download the model with:
+
+```powershell
+ollama --version
+ollama pull llama3.1:8b
+```
+
+The Windows Ollama app starts the local server automatically; run `ollama serve`
+only if you need to start it manually.
+
+The system can also be configured for other LLM providers through `.env`.clear
 
 ---
 
