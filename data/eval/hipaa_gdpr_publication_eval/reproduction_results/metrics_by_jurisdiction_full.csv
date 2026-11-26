@@ -1,0 +1,4 @@
+run_id,slice_type,slice_value,total_queries,accuracy,citation_strict_correctness,hit_rate,recall_at_k,faithfulness_mean,false_allow_rate,false_block_rate,lifecycle_compliance_rate,stale_leakage_rate,jurisdiction_alignment_rate,topic_alignment_rate,reasoner_consistency_rate,ontology_constraint_violation_rate,created_at
+20261126T145357Z,jurisdiction,EU,15,0.9333333333333333,1.0,1.0,0.6,0.08864832924332838,0.0,0.0,1.0,0.0,1.0,0.3333333333333333,1.0,0.2,2026-11-26T14:54:38.947598+00:00
+20261126T145357Z,jurisdiction,UNKNOWN,18,1.0,1.0,1.0,0.0,0.050394030235390304,0.0,0.0,1.0,0.0,1.0,1.0,1.0,1.0,2026-11-26T14:54:38.947245+00:00
+20261126T145357Z,jurisdiction,US_HIPAA,37,0.43243243243243246,0.5675675675675675,1.0,0.35135135135135137,0.05160701568020584,0.0,0.0,1.0,0.0,1.0,0.4864864864864865,1.0,0.35135135135135137,2026-11-26T14:54:38.947844+00:00

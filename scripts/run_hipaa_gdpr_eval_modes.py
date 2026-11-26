@@ -17,7 +17,7 @@ DEFAULT_GROUND_TRUTH = DEFAULT_EVAL_DIR / "ground_truth.jsonl"
 DEFAULT_RESULTS_DIR = DEFAULT_EVAL_DIR / "results"
 DEFAULT_CURVES_DIR = DEFAULT_EVAL_DIR / "curves"
 DEFAULT_DB_PATH = DEFAULT_RESULTS_DIR / "eval_modes.db"
-VALID_MODES = ("baseline", "ontology_gated", "full")
+VALID_MODES = ("prompt_only", "baseline", "ontology_gated", "full")
 
 
 def _repo_path(path: Path) -> str:
@@ -498,7 +498,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         nargs="+",
         choices=VALID_MODES,
         default=list(VALID_MODES),
-        help="Evaluation modes to run (default: baseline ontology_gated full).",
+        help="Evaluation modes to run (default: prompt_only baseline ontology_gated full).",
     )
     parser.add_argument("--gateway-url", default="http://localhost:8000")
     parser.add_argument("--nlu-url", default="http://localhost:8002")

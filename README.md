@@ -112,6 +112,7 @@ Minimal Ollama configuration:
 LLM_PROVIDER=ollama
 OLLAMA_BASE_URL=http://host.docker.internal:11434
 OLLAMA_MODEL=llama3.1:8b
+OLLAMA_INGESTION_MODEL=tinyllama:latest
 OLLAMA_TIMEOUT_SECONDS=600
 OLLAMA_NUM_PREDICT=512
 OLLAMA_NUM_CTX=4096

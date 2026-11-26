@@ -115,6 +115,7 @@ class GatewayQueryRequest(NLURequest):
     max_chunks: int = 5
     bypass_reasoner: bool = False
     bypass_validator: bool = False
+    bypass_rag: bool = False
     disable_input_gate: bool = False
     disable_ontology_filters: bool = False
 
@@ -2335,7 +2336,11 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
             }
             if req.bypass_reasoner or req.disable_ontology_filters:
                 rag_kwargs["disable_ontology_filters"] = True
-            rag_response = call_rag(**rag_kwargs)
+            rag_response = (
+                RAGRetrievalResponse(chunks=[])
+                if req.bypass_rag
+                else call_rag(**rag_kwargs)
+            )
             metrics["sparql_ms"] = 0.0
             metrics["rag_ms"] = _now_ms() - t0
             metrics["retrieved_chunks"] = len(rag_response.chunks)
@@ -2469,7 +2474,11 @@ def run_query_with_metrics(req: GatewayQueryRequest) -> Dict[str, Any]:
                 }
                 if req.disable_ontology_filters:
                     rag_kwargs["disable_ontology_filters"] = True
-                rag_response = call_rag(**rag_kwargs)
+                rag_response = (
+                    RAGRetrievalResponse(chunks=[])
+                    if req.bypass_rag
+                    else call_rag(**rag_kwargs)
+                )
 
             if rag_response.chunks:
                 full_article_chunks = [
@@ -2952,7 +2961,11 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
         }
         if request.bypass_reasoner or request.disable_ontology_filters:
             rag_kwargs["disable_ontology_filters"] = True
-        rag_response = call_rag(**rag_kwargs)
+        rag_response = (
+            RAGRetrievalResponse(chunks=[])
+            if request.bypass_rag
+            else call_rag(**rag_kwargs)
+        )
         _stage_t["rag_ms"] = _now_ms() - t0
     elif nlu_result.intent == "compare_jurisdictions" and nlu_result.secondary_jurisdiction:
         t0 = _now_ms()
@@ -3061,7 +3074,11 @@ def query(request: GatewayQueryRequest) -> GatewayQueryResponse:
             }
             if request.disable_ontology_filters:
                 rag_kwargs["disable_ontology_filters"] = True
-            rag_response = call_rag(**rag_kwargs)
+            rag_response = (
+                RAGRetrievalResponse(chunks=[])
+                if request.bypass_rag
+                else call_rag(**rag_kwargs)
+            )
 
         if rag_response.chunks:
             obligation_mode = _is_obligation_query(request.text)

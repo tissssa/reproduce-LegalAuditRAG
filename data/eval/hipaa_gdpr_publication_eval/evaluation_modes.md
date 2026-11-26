@@ -2,12 +2,13 @@
 
 ## Purpose
 
-This file documents how to run the HIPAA/GDPR publication dataset across the three ablation modes used in the paper.
+This file documents how to run the HIPAA/GDPR publication dataset across the prompt-only baseline and ablation modes used in the paper.
 
 ## Modes
 
 | Mode | Retrieval | Reasoner/SPARQL | Validator | Purpose |
 |---|---|---|---|---|
+| `prompt_only` | Disabled | Bypassed | Bypassed | Measures the model without retrieval |
 | `baseline` | Semantic RAG without ontology filters | Bypassed | Bypassed | Measures basic RAG behavior |
 | `ontology_gated` | Ontology-filtered RAG | Enabled | Bypassed | Isolates active-law and jurisdiction grounding |
 | `full` | Ontology-filtered RAG | Enabled | Enabled | Measures the complete governed RAG pipeline |
@@ -16,7 +17,7 @@ For the publication ablation, disable the NLU input block so safety and legal bl
 
 ## Command
 
-Run all modes:
+Run all modes, including the prompt-only baseline:
 
 ```bash
 python scripts/run_hipaa_gdpr_eval_modes.py
