@@ -16,21 +16,6 @@ from services.common import (
 from services.gateway_service import app
 
 
-def test_gateway_query_request_supports_prompt_only_baseline() -> None:
-    from services.gateway_service import GatewayQueryRequest
-
-    request = GatewayQueryRequest(
-        text="What does GDPR Article 33 require?",
-        bypass_rag=True,
-        bypass_reasoner=True,
-        bypass_validator=True,
-    )
-
-    assert request.bypass_rag is True
-    assert request.bypass_reasoner is True
-    assert request.bypass_validator is True
-
-
 def _make_dummy_pipeline() -> tuple[
     NLUResult, list[ReasonerStatus], RAGRetrievalResponse, LLMResponse, ValidationResult
 ]:

@@ -541,11 +541,10 @@ def run_eval(args: argparse.Namespace) -> str:
                     "text": gt.text,
                     "language": gt.language,
                     "max_chunks": int(args.top_k),
-                    "bypass_reasoner": args.mode in ("baseline", "prompt_only"),
-                    "bypass_validator": args.mode in ("baseline", "prompt_only", "ontology_gated"),
-                    "bypass_rag": args.mode == "prompt_only",
+                    "bypass_reasoner": args.mode == "baseline",
+                    "bypass_validator": args.mode in ("baseline", "ontology_gated"),
                     "disable_input_gate": bool(args.disable_input_gate),
-                    "disable_ontology_filters": args.mode in ("baseline", "prompt_only"),
+                    "disable_ontology_filters": args.mode == "baseline",
                 },
             )
             elapsed_ms = (time.perf_counter() - start) * 1000.0
@@ -560,19 +559,15 @@ def run_eval(args: argparse.Namespace) -> str:
                 else None
             )
 
-            rag_data = (
-                {"chunks": []}
-                if args.mode == "prompt_only"
-                else _rag_retrieve(
-                    client,
-                    args.rag_url,
-                    gt.text,
-                    gt.topic or parsed_topic,
-                    gt.jurisdiction or parsed_jurisdiction,
-                    int(args.top_k),
-                    reasoner_status_map,
-                    disable_ontology_filters=args.mode == "baseline",
-                )
+            rag_data = _rag_retrieve(
+                client,
+                args.rag_url,
+                gt.text,
+                gt.topic or parsed_topic,
+                gt.jurisdiction or parsed_jurisdiction,
+                int(args.top_k),
+                reasoner_status_map,
+                disable_ontology_filters=args.mode == "baseline",
             )
             rag_chunks = rag_data.get("chunks", []) if isinstance(rag_data, dict) else []
             rag_citations: List[str] = []
@@ -1140,11 +1135,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["prompt_only", "baseline", "ontology_gated", "full"],
+        choices=["baseline", "ontology_gated", "full"],
         default="full",
         help=(
             "Evaluation mode (default: full). "
-            "prompt_only: bypass RAG, reasoner, and SHACL as a no-retrieval baseline. "
             "baseline: bypass_reasoner=True, bypass_validator=True — gateway skips reasoner and "
             "SHACL; RAG may still apply vector-metadata status filters unless separately disabled. "
             "ontology_gated: bypass_validator=True — reasoner and SPARQL grounding active, SHACL off. "
