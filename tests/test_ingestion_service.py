@@ -16,6 +16,12 @@ def _isolate_ontology_file(monkeypatch, tmp_path: Path) -> None:
     ontology_copy = tmp_path / "LegalRuleOntology.ttl"
     shutil.copy2(Path("LegalRuleOntology.ttl"), ontology_copy)
     monkeypatch.setenv("ONTOLOGY_FILE", str(ontology_copy))
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    monkeypatch.setattr(ingestion_service, "DOCS_DIR", docs_dir)
+    docs_index_path = tmp_path / "docs_index" / "index.json"
+    docs_index_path.parent.mkdir()
+    monkeypatch.setattr(ingestion_service, "DOCS_INDEX_PATH", docs_index_path)
 
 
 def test_health_endpoint_reports_ingestion_flow() -> None:

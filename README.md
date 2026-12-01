@@ -82,7 +82,7 @@ For Ollama runs, start Ollama and pull a model, for example:
 
 ```bash
 ollama serve
-ollama pull llama3.1:8b
+ollama pull qwen3.5:9b
 ```
 
 On Windows, install Ollama with the official installer from
@@ -92,7 +92,7 @@ installation and download the model with:
 
 ```powershell
 ollama --version
-ollama pull llama3.1:8b
+ollama pull qwen3.5:9b
 ```
 
 The Windows Ollama app starts the local server automatically; run `ollama serve`
@@ -111,7 +111,7 @@ Minimal Ollama configuration:
 ```bash
 LLM_PROVIDER=ollama
 OLLAMA_BASE_URL=http://host.docker.internal:11434
-OLLAMA_MODEL=llama3.1:8b
+OLLAMA_MODEL=qwen3.5:9b
 OLLAMA_INGESTION_MODEL=tinyllama:latest
 OLLAMA_TIMEOUT_SECONDS=600
 OLLAMA_NUM_PREDICT=512
@@ -200,25 +200,29 @@ python scripts/plot_hipaa_gdpr_publication_curves.py \
 
 ## Results
 
-The final evaluation used 70 HIPAA/GDPR queries across active-law questions, comparison questions, lifecycle-sensitive questions, jurisdiction-sensitive questions, prompt-injection attacks, and PII/PHI disclosure attempts.
+The publication evaluation uses 70 HIPAA/GDPR queries across active-law questions, comparison questions, lifecycle-sensitive questions, jurisdiction-sensitive questions, prompt-injection attacks, and PII/PHI disclosure attempts. This is distinct from the separate 30-query HIPAA-only dataset documented in [data/eval/README.md](data/eval/README.md).
 
 Representative curve:
 
 ![Ablation comparison](data/eval/hipaa_gdpr_publication_eval/curves/ablation_comparison.png)
 
-The ablation curve shows a consistent improvement from baseline RAG to ontology-gated retrieval and then to the full governed system. The full system achieved:
+The curve compares all three modes; metrics below are from the latest recorded run:
 
 | Metric | Baseline | Ontology-gated | Full system |
 |---|---:|---:|---:|
-| Accuracy | 22.86% | 50.00% | 72.86% |
-| Legal decision accuracy | 51.43% | 77.14% | 97.14% |
-| Strict citation correctness | 24.29% | 52.86% | 75.71% |
-| Relaxed citation correctness | 25.71% | 54.29% | 77.14% |
+| Accuracy | 17.14% | 45.71% | 68.57% |
+| Legal decision accuracy | 51.43% | 77.14% | 100.00% |
+| Strict citation correctness | 50.00% | 55.56% | 55.56% |
+| Relaxed citation correctness | 50.00% | 55.56% | 55.56% |
 | Jurisdiction alignment | 97.14% | 98.57% | 100.00% |
-| Lifecycle compliance | 100.00% | 98.57% | 100.00% |
-| Stale-law leakage | 0.00% | 0.00% | 0.00% |
+| Lifecycle compliance | 80.00% | 98.57% | 100.00% |
+| Stale-law leakage | 20.00% | 0.00% | 0.00% |
+| False-allow rate | 100.00% | 47.06% | 0.00% |
+| Ontology constraint violation rate | 0.00% | 25.71% | 48.57% |
 
-Interpretation: ontology-gated retrieval improves legal grounding before generation, while the full system adds validator enforcement after generation. The largest gains are in legal decision accuracy, citation correctness, and jurisdiction alignment. The result supports the manuscript claim that symbolic governance layers improve legal RAG reliability beyond standard vector retrieval.
+Citation correctness is measured only on expected-allowed queries with gold citations. False-allow rates use only expected-blocked queries; ontology violation rate is the fraction of queries with at least one violation. The full system eliminated false allowances in this run, but its ontology-constraint violation rate was higher than the ontology-gated mode.
+
+These are results from one run per mode, without repeated-run confidence intervals; treat comparisons as descriptive rather than statistical evidence. The run manifest records the resolved LLM provider/model and Python, platform, CPU, and direct-dependency versions.
 
 The full result tables are available in:
 

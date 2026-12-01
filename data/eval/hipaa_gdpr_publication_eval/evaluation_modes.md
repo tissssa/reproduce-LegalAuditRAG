@@ -65,6 +65,10 @@ Override URLs if needed:
 python scripts/run_hipaa_gdpr_eval_modes.py --gateway-url http://localhost:8000 --nlu-url http://localhost:8002 --reasoner-url http://localhost:8001 --rag-url http://localhost:8003
 ```
 
+If the LLM health endpoint is not available at `http://localhost:8004/health`,
+pass `--llm-health-url <URL>`. The manifest records only the resolved provider
+and model, not the health URL or provider base URL.
+
 ## Outputs
 
 All mode artifacts are written to:
@@ -90,9 +94,9 @@ metrics_full.json
 queries_scored_baseline.csv
 queries_scored_ontology_gated.csv
 queries_scored_full.csv
-run_summary_baseline.csv
-run_summary_ontology_gated.csv
-run_summary_full.csv
+summary_baseline.csv
+summary_ontology_gated.csv
+summary_full.csv
 ```
 
 If `--comparison-plots` is used, comparison figures are written to:
@@ -106,4 +110,6 @@ data/eval/hipaa_gdpr_publication_eval/curves/
 - The Batch UI is useful for validating the full-system workflow, but it does not expose controls for `baseline` or `ontology_gated`.
 - Use this runner for the paper ablation study because it applies the same dataset consistently across all three modes.
 - Use `--disable-input-gate` for the paper ablation; any `input_gate` block source in that run should be treated as a configuration error.
-- The generated `mode_runs.json` records run IDs and copied artifacts for traceability.
+- The generated `mode_runs.json` records run IDs, copied artifacts, runtime Python/platform/dependency versions, and the resolved LLM provider/model. The LLM health URL and base URL are not stored.
+- Each `metrics_by_group.csv` rate uses its eligible denominator: false-allow rates use expected-blocked queries, false-block rates use expected-allowed queries, and citation correctness uses expected-allowed queries with gold citations. Rates with no eligible queries are blank.
+- Ontology constraint violation rate is binary per query: a query counts as a violation if its violation count is greater than zero.

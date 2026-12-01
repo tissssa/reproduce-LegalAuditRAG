@@ -88,7 +88,8 @@ def validate_vendor_checksums(root: Path = PROJECT_ROOT) -> list[str]:
         if not target.is_file():
             errors.append(f"missing cached ontology: {filename}")
             continue
-        actual = hashlib.sha256(target.read_bytes()).hexdigest()
+        # The manifest hashes canonical LF text; normalize platform checkout endings.
+        actual = hashlib.sha256(target.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         if actual != expected:
             errors.append(f"checksum mismatch: {filename}")
     return errors

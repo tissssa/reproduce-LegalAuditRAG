@@ -1,8 +1,21 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi.testclient import TestClient
+import pytest
 
 from services import ingestion_service
+
+
+@pytest.fixture(autouse=True)
+def _isolate_docs_directory(monkeypatch, tmp_path: Path) -> None:
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    monkeypatch.setattr(ingestion_service, "DOCS_DIR", docs_dir)
+    docs_index_path = tmp_path / "docs_index" / "index.json"
+    docs_index_path.parent.mkdir()
+    monkeypatch.setattr(ingestion_service, "DOCS_INDEX_PATH", docs_index_path)
 
 
 def test_upload_route_accepts_pdf_payload(monkeypatch) -> None:

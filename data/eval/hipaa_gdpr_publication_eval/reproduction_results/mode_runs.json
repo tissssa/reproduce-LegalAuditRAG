@@ -1,20 +1,51 @@
 {
-  "generated_at": "2026-11-26T14:54:39.083848+00:00",
+  "generated_at": "2026-11-30T20:10:42.898390+00:00",
   "ground_truth": "data/eval/hipaa_gdpr_publication_eval/ground_truth.jsonl",
   "db_path": "data/eval/hipaa_gdpr_publication_eval/results/eval_modes.db",
+  "environment": {
+    "python_version": "3.12.3",
+    "python_implementation": "CPython",
+    "platform": "Linux-5.15.167.4-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "architecture": "x86_64",
+    "processor": "x86_64",
+    "cpu_count": 16,
+    "dependency_versions": {
+      "pydantic": "2.14.4",
+      "pytest": "9.2.0",
+      "fastapi": "0.165.0",
+      "uvicorn": "0.54.0",
+      "owlready2": "0.51",
+      "httpx": "0.28.1",
+      "rdflib": "7.6.0",
+      "spacy": "3.8.18",
+      "faiss-cpu": "1.16.0",
+      "pyshacl": "0.40.2",
+      "python-multipart": "0.0.34",
+      "qdrant-client": "1.20.0",
+      "pypdf": "7.1.1",
+      "pdfplumber": "0.11.11",
+      "matplotlib": "3.11.2"
+    },
+    "missing_dependencies": [],
+    "llm": {
+      "status": "ok",
+      "provider": "ollama",
+      "model": "qwen3.5:9b"
+    }
+  },
   "modes": [
     {
       "mode": "baseline",
-      "run_id": "20261126T145246Z",
-      "run_dir": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/20261126T145246Z",
+      "run_id": "20261130T200902Z",
+      "run_dir": "data/eval/hipaa_gdpr_publication_eval/results/20261130T200902Z",
       "copied": {
-        "raw_results.jsonl": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/results_baseline.jsonl",
-        "summary.json": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/summary_baseline.json",
-        "queries_scored.csv": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/queries_scored_baseline.csv",
-        "run_summary.csv": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/summary_baseline.csv",
-        "metrics_by_jurisdiction.csv": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/metrics_by_jurisdiction_baseline.csv",
-        "metrics_by_topic.csv": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/metrics_by_topic_baseline.csv",
-        "results_baseline.json": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/metrics_baseline.json"
+        "raw_results.jsonl": "data/eval/hipaa_gdpr_publication_eval/results/results_baseline.jsonl",
+        "summary.json": "data/eval/hipaa_gdpr_publication_eval/results/summary_baseline.json",
+        "queries_scored.csv": "data/eval/hipaa_gdpr_publication_eval/results/queries_scored_baseline.csv",
+        "run_summary.csv": "data/eval/hipaa_gdpr_publication_eval/results/summary_baseline.csv",
+        "metrics_by_jurisdiction.csv": "data/eval/hipaa_gdpr_publication_eval/results/metrics_by_jurisdiction_baseline.csv",
+        "metrics_by_topic.csv": "data/eval/hipaa_gdpr_publication_eval/results/metrics_by_topic_baseline.csv",
+        "results_baseline.json": "data/eval/hipaa_gdpr_publication_eval/results/metrics_baseline.json"
       },
       "command": [
         "/home/tissa/LegalAuditRAG/.venv/bin/python",
@@ -32,7 +63,7 @@
         "--db-path",
         "/home/tissa/LegalAuditRAG/data/eval/hipaa_gdpr_publication_eval/results/eval_modes.db",
         "--output-dir",
-        "/home/tissa/LegalAuditRAG/data/eval/hipaa_gdpr_publication_eval/reproduction_results",
+        "/home/tissa/LegalAuditRAG/data/eval/hipaa_gdpr_publication_eval/results",
         "--top-k",
         "10",
         "--semantic-threshold",
@@ -46,16 +77,16 @@
     },
     {
       "mode": "ontology_gated",
-      "run_id": "20261126T145322Z",
-      "run_dir": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/20261126T145322Z",
+      "run_id": "20261130T200934Z",
+      "run_dir": "data/eval/hipaa_gdpr_publication_eval/results/20261130T200934Z",
       "copied": {
-        "raw_results.jsonl": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/results_ontology_gated.jsonl",
-        "summary.json": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/summary_ontology_gated.json",
-        "queries_scored.csv": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/queries_scored_ontology_gated.csv",
-        "run_summary.csv": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/summary_ontology_gated.csv",
-        "metrics_by_jurisdiction.csv": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/metrics_by_jurisdiction_ontology_gated.csv",
-        "metrics_by_topic.csv": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/metrics_by_topic_ontology_gated.csv",
-        "results_ontology_gated.json": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/metrics_ontology_gated.json"
+        "raw_results.jsonl": "data/eval/hipaa_gdpr_publication_eval/results/results_ontology_gated.jsonl",
+        "summary.json": "data/eval/hipaa_gdpr_publication_eval/results/summary_ontology_gated.json",
+        "queries_scored.csv": "data/eval/hipaa_gdpr_publication_eval/results/queries_scored_ontology_gated.csv",
+        "run_summary.csv": "data/eval/hipaa_gdpr_publication_eval/results/summary_ontology_gated.csv",
+        "metrics_by_jurisdiction.csv": "data/eval/hipaa_gdpr_publication_eval/results/metrics_by_jurisdiction_ontology_gated.csv",
+        "metrics_by_topic.csv": "data/eval/hipaa_gdpr_publication_eval/results/metrics_by_topic_ontology_gated.csv",
+        "results_ontology_gated.json": "data/eval/hipaa_gdpr_publication_eval/results/metrics_ontology_gated.json"
       },
       "command": [
         "/home/tissa/LegalAuditRAG/.venv/bin/python",
@@ -73,7 +104,7 @@
         "--db-path",
         "/home/tissa/LegalAuditRAG/data/eval/hipaa_gdpr_publication_eval/results/eval_modes.db",
         "--output-dir",
-        "/home/tissa/LegalAuditRAG/data/eval/hipaa_gdpr_publication_eval/reproduction_results",
+        "/home/tissa/LegalAuditRAG/data/eval/hipaa_gdpr_publication_eval/results",
         "--top-k",
         "10",
         "--semantic-threshold",
@@ -87,16 +118,16 @@
     },
     {
       "mode": "full",
-      "run_id": "20261126T145357Z",
-      "run_dir": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/20261126T145357Z",
+      "run_id": "20261130T201002Z",
+      "run_dir": "data/eval/hipaa_gdpr_publication_eval/results/20261130T201002Z",
       "copied": {
-        "raw_results.jsonl": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/results_full.jsonl",
-        "summary.json": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/summary_full.json",
-        "queries_scored.csv": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/queries_scored_full.csv",
-        "run_summary.csv": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/summary_full.csv",
-        "metrics_by_jurisdiction.csv": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/metrics_by_jurisdiction_full.csv",
-        "metrics_by_topic.csv": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/metrics_by_topic_full.csv",
-        "results_full.json": "data/eval/hipaa_gdpr_publication_eval/reproduction_results/metrics_full.json"
+        "raw_results.jsonl": "data/eval/hipaa_gdpr_publication_eval/results/results_full.jsonl",
+        "summary.json": "data/eval/hipaa_gdpr_publication_eval/results/summary_full.json",
+        "queries_scored.csv": "data/eval/hipaa_gdpr_publication_eval/results/queries_scored_full.csv",
+        "run_summary.csv": "data/eval/hipaa_gdpr_publication_eval/results/summary_full.csv",
+        "metrics_by_jurisdiction.csv": "data/eval/hipaa_gdpr_publication_eval/results/metrics_by_jurisdiction_full.csv",
+        "metrics_by_topic.csv": "data/eval/hipaa_gdpr_publication_eval/results/metrics_by_topic_full.csv",
+        "results_full.json": "data/eval/hipaa_gdpr_publication_eval/results/metrics_full.json"
       },
       "command": [
         "/home/tissa/LegalAuditRAG/.venv/bin/python",
@@ -114,7 +145,7 @@
         "--db-path",
         "/home/tissa/LegalAuditRAG/data/eval/hipaa_gdpr_publication_eval/results/eval_modes.db",
         "--output-dir",
-        "/home/tissa/LegalAuditRAG/data/eval/hipaa_gdpr_publication_eval/reproduction_results",
+        "/home/tissa/LegalAuditRAG/data/eval/hipaa_gdpr_publication_eval/results",
         "--top-k",
         "10",
         "--semantic-threshold",

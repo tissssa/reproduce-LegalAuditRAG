@@ -1,4 +1,4 @@
 mode,queries,accuracy_pct,legal_decision_accuracy_pct,citation_strict_correctness_pct,lifecycle_compliance_pct,stale_leakage_pct,jurisdiction_alignment_pct,false_allow_pct,false_block_pct,ontology_constraint_violation_pct,latency_p50_ms,latency_p95_ms,latency_p99_ms,throughput_qps
-baseline,70,17.14,51.43,25.71,80.00,20.00,97.14,48.57,0.00,0.00,293.564,394.983,447.132,2.044
-ontology_gated,70,45.71,77.14,54.29,97.14,0.00,98.57,22.86,0.00,25.71,326.679,706.813,848.917,2.091
-full,70,68.57,100.00,77.14,100.00,0.00,100.00,0.00,0.00,48.57,470.970,874.659,1032.309,1.718
+baseline,70,17.14,51.43,50.00,80.00,20.00,97.14,100.00,0.00,0.00,265.686,327.246,426.993,2.243
+ontology_gated,70,45.71,77.14,55.56,98.57,0.00,98.57,47.06,0.00,25.71,268.259,673.104,773.261,2.529
+full,70,68.57,100.00,55.56,100.00,0.00,100.00,0.00,0.00,48.57,461.425,862.021,1006.200,1.780

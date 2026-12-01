@@ -41,9 +41,12 @@ python scripts/run_local_eval.py ^
   --semantic-threshold 0.75
 ```
 
-Generate curves:
+Generate the HIPAA/GDPR publication curves (this script requires the publication
+runner's mode outputs):
 ```bash
-python scripts/plot_eval_curves.py --db-path data/eval/eval.db --run-id <RUN_ID>
+python scripts/plot_hipaa_gdpr_publication_curves.py \
+  --results-dir data/eval/hipaa_gdpr_publication_eval/results \
+  --curves-dir data/eval/hipaa_gdpr_publication_eval/curves
 ```
 
 ### 3) Stored Artifacts
@@ -73,8 +76,8 @@ Core:
 - `Faithfulness`
 - `Latency p95`
 - `Throughput` (queries/sec)
-- `False Allow`
-- `False Block`
+- `False Allow` (denominator: expected-blocked queries)
+- `False Block` (denominator: expected-allowed queries)
 
 Ontology metrics:
 - `Lifecycle Compliance`
@@ -87,6 +90,8 @@ Ontology metrics:
 ### 5) Notes
 
 - Citation strict correctness is reported separately from answer accuracy.
+- Citation correctness is averaged only over expected-allowed queries that have gold citations. Group tables leave it blank when there are no eligible queries.
+- Ontology constraint violation rate is the fraction of queries with at least one violation, not the mean number of violations.
 - Semantic scoring uses sentence-transformers when available, with lexical fallback.
 - `Hit Rate` and `Recall@K` are computed from direct RAG retrieval calls during evaluation.
 - For publication reproducibility, keep model/config/ontology versions fixed per run.

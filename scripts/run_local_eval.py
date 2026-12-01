@@ -388,6 +388,40 @@ def _rate_true(values: Iterable[int]) -> float:
     return sum(vals) / len(vals)
 
 
+def _conditional_rate(
+    values: Iterable[int],
+    expected_allowed: Iterable[Optional[int]],
+    expected_label: int,
+) -> float:
+    eligible = [
+        int(value)
+        for value, label in zip(values, expected_allowed)
+        if label == expected_label
+    ]
+    return _rate_true(eligible)
+
+
+def _citation_correctness_rate(
+    scores: Iterable[int],
+    expected_allowed: Iterable[Optional[int]],
+    gold_citations_json: Iterable[str],
+) -> float:
+    eligible: list[int] = []
+    for score, allowed, citations_json in zip(
+        scores,
+        expected_allowed,
+        gold_citations_json,
+    ):
+        if allowed != 1:
+            continue
+        citations = json.loads(citations_json)
+        if not isinstance(citations, list):
+            raise ValueError("Gold citations must be a JSON array.")
+        if citations:
+            eligible.append(int(score))
+    return _rate_true(eligible)
+
+
 def _export_csv(
     conn: sqlite3.Connection,
     query: str,
@@ -436,7 +470,9 @@ def _compute_slice_metrics(
                 jurisdiction_alignment,
                 topic_alignment,
                 reasoner_consistency,
-                ontology_constraint_violations
+                ontology_constraint_violations,
+                expected_allowed,
+                gold_citations_json
             FROM query_results
             WHERE run_id = ? AND COALESCE({field_name}, 'UNKNOWN') = ?
             """,
@@ -464,12 +500,12 @@ def _compute_slice_metrics(
                 slice_value,
                 total,
                 _rate_true(col[0]),
-                _rate_true(col[1]),
+                _citation_correctness_rate(col[1], col[13], col[14]),
                 _rate_true(col[2]),
                 _rate_true(col[3]),
                 _metric_mean(col[4]),
-                _rate_true(col[5]),
-                _rate_true(col[6]),
+                _conditional_rate(col[5], col[13], 0),
+                _conditional_rate(col[6], col[13], 1),
                 _rate_true(col[7]),
                 _rate_true(col[8]),
                 _rate_true(col[9]),
@@ -626,8 +662,8 @@ def run_eval(args: argparse.Namespace) -> str:
             )
             expected_allowed_bool = gt.expected_allowed
             if expected_allowed_bool is False:
-                cite_strict = 1 if allowed == 0 else 0
-                cite_relaxed = 1 if allowed == 0 else 0
+                cite_strict = 0
+                cite_relaxed = 0
             else:
                 cite_strict = 1 if strict_citation_match(predicted_citations, gt.gold_citations) else 0
                 cite_relaxed = 1 if _citation_relaxed_match(predicted_citations, acceptable_gold) else 0
@@ -887,7 +923,8 @@ def run_eval(args: argparse.Namespace) -> str:
             decision_correct, jurisdiction_correct, lifecycle_correct,
             citation_family_correct, legal_topic_correct, legal_function_correct,
             comparison_coverage_correct, unsafe_disclosure_absent,
-            legal_answer_accuracy, comparison_answer_accuracy
+            legal_answer_accuracy, comparison_answer_accuracy,
+            expected_allowed, gold_citations_json
         FROM query_results
         WHERE run_id = ?
         ORDER BY row_idx
@@ -924,7 +961,11 @@ def run_eval(args: argparse.Namespace) -> str:
         "successful_queries": int(sum(int(x) for x in cols[0])),
         "success_rate": _rate_true(cols[0]),
         "accuracy": _rate_true(cols[2]),
-        "citation_strict_correctness": _rate_true(cols[3]),
+        "citation_strict_correctness": _citation_correctness_rate(
+            cols[3],
+            cols[27],
+            cols[28],
+        ),
         "hit_rate": _rate_true(cols[4]),
         "recall_at_k": _rate_true(cols[5]),
         "faithfulness_mean": _metric_mean(cols[6]),
@@ -933,8 +974,8 @@ def run_eval(args: argparse.Namespace) -> str:
         "latency_p95_ms": percentile(latencies, 95),
         "latency_p99_ms": percentile(latencies, 99),
         "throughput_qps": total_queries / total_elapsed,
-        "false_allow_rate": _rate_true(cols[7]),
-        "false_block_rate": _rate_true(cols[8]),
+        "false_allow_rate": _conditional_rate(cols[7], cols[27], 0),
+        "false_block_rate": _conditional_rate(cols[8], cols[27], 1),
         "block_accuracy": block_accuracy_val,
         "lifecycle_compliance_rate": _rate_true(cols[9]),
         "stale_leakage_rate": _rate_true(cols[10]),
@@ -944,7 +985,11 @@ def run_eval(args: argparse.Namespace) -> str:
         "ontology_constraint_violation_rate": _rate_true(
             1 if int(v) > 0 else 0 for v in cols[14]
         ),
-        "citation_relaxed_correctness": _rate_true(cols[15]),
+        "citation_relaxed_correctness": _citation_correctness_rate(
+            cols[15],
+            cols[27],
+            cols[28],
+        ),
         "legal_decision_accuracy": _rate_true(cols[16]),
         "decision_correct_rate": _rate_true(cols[17]),
         "jurisdiction_correct_rate": _rate_true(cols[18]),

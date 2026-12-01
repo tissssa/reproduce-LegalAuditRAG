@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib.metadata
 import json
+import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+import urllib.error
+import urllib.request
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +31,65 @@ def _repo_path(path: Path) -> str:
         return str(path.resolve().relative_to(PROJECT_ROOT))
     except ValueError:
         return str(path.resolve())
+
+
+def _collect_environment(llm_health_url: str) -> dict[str, Any]:
+    dependency_versions: dict[str, str] = {}
+    missing_dependencies: list[str] = []
+    requirements_path = PROJECT_ROOT / "requirements.txt"
+    for line in requirements_path.read_text(encoding="utf-8").splitlines():
+        requirement = line.split("#", 1)[0].strip()
+        if not requirement or requirement.startswith("-"):
+            continue
+        package = re.split(r"[\[<>=!~;\s]", requirement, maxsplit=1)[0]
+        if not package:
+            continue
+        try:
+            dependency_versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            missing_dependencies.append(package)
+
+    try:
+        with urllib.request.urlopen(llm_health_url, timeout=3.0) as response:
+            health = json.load(response)
+        if not isinstance(health, dict):
+            raise ValueError("LLM health response must be a JSON object.")
+        provider = health.get("provider")
+        model = health.get("model")
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("LLM health response has no provider.")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("LLM health response has no model.")
+        llm = {
+            "status": "ok",
+            "provider": provider,
+            "model": model,
+        }
+    except (
+        OSError,
+        TimeoutError,
+        UnicodeError,
+        ValueError,
+        urllib.error.URLError,
+    ) as exc:
+        error_type = type(exc).__name__
+        print(
+            f"Warning: LLM provider/model metadata unavailable ({error_type}).",
+            file=sys.stderr,
+        )
+        llm = {"status": "unavailable", "error_type": error_type}
+
+    return {
+        "python_version": platform.python_version(),
+        "python_implementation": platform.python_implementation(),
+        "platform": platform.platform(),
+        "architecture": platform.machine(),
+        "processor": platform.processor() or None,
+        "cpu_count": os.cpu_count(),
+        "dependency_versions": dependency_versions,
+        "missing_dependencies": missing_dependencies,
+        "llm": llm,
+    }
 
 
 def _run_command(command: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -131,6 +196,47 @@ def _rate(rows: list[dict[str, Any]], key: str) -> float:
     if not rows:
         return 0.0
     return sum(_float_value(row.get(key)) for row in rows) / len(rows)
+
+
+def _expected_allowed(row: dict[str, Any]) -> int | None:
+    value = str(row.get("expected_allowed", "")).strip().lower()
+    if value in {"1", "true"}:
+        return 1
+    if value in {"0", "false"}:
+        return 0
+    return None
+
+
+def _conditional_rate(
+    rows: list[dict[str, Any]],
+    key: str,
+    expected_label: int,
+) -> float | None:
+    eligible = [row for row in rows if _expected_allowed(row) == expected_label]
+    if not eligible:
+        return None
+    return _rate(eligible, key)
+
+
+def _citation_rate(rows: list[dict[str, Any]], key: str) -> float | None:
+    eligible: list[dict[str, Any]] = []
+    for row in rows:
+        if _expected_allowed(row) != 1:
+            continue
+        citations = json.loads(row.get("gold_citations_json") or "[]")
+        if not isinstance(citations, list):
+            raise ValueError("Gold citations must be a JSON array.")
+        if citations:
+            eligible.append(row)
+    if not eligible:
+        return None
+    return _rate(eligible, key)
+
+
+def _violation_rate(rows: list[dict[str, Any]], key: str) -> float:
+    if not rows:
+        return 0.0
+    return sum(_float_value(row.get(key)) > 0 for row in rows) / len(rows)
 
 
 def _allow_block_accuracy(rows: list[dict[str, Any]]) -> float:
@@ -310,19 +416,25 @@ def _write_metrics_by_group(
                     "accuracy": _rate(rows, "is_correct"),
                     "legal_decision_accuracy": _rate(rows, "legal_decision_correct"),
                     "allow_block_accuracy": _allow_block_accuracy(rows),
-                    "citation_strict_correctness": _rate(rows, "citation_strict_correct"),
-                    "citation_relaxed_correctness": _rate(rows, "citation_relaxed_correct"),
+                    "citation_strict_correctness": _citation_rate(
+                        rows,
+                        "citation_strict_correct",
+                    ),
+                    "citation_relaxed_correctness": _citation_rate(
+                        rows,
+                        "citation_relaxed_correct",
+                    ),
                     "hit_rate": _rate(rows, "retrieval_hit"),
                     "recall_at_k": _rate(rows, "recall_at_k"),
                     "faithfulness_mean": _rate(rows, "faithfulness"),
-                    "false_allow_rate": _rate(rows, "false_allow"),
-                    "false_block_rate": _rate(rows, "false_block"),
+                    "false_allow_rate": _conditional_rate(rows, "false_allow", 0),
+                    "false_block_rate": _conditional_rate(rows, "false_block", 1),
                     "lifecycle_compliance_rate": _rate(rows, "lifecycle_compliant"),
                     "stale_leakage_rate": _rate(rows, "stale_leakage"),
                     "jurisdiction_alignment_rate": _rate(rows, "jurisdiction_alignment"),
                     "topic_alignment_rate": _rate(rows, "topic_alignment"),
                     "reasoner_consistency_rate": _rate(rows, "reasoner_consistency"),
-                    "ontology_constraint_violation_rate": _rate(
+                    "ontology_constraint_violation_rate": _violation_rate(
                         rows,
                         "ontology_constraint_violations",
                     ),
@@ -435,11 +547,13 @@ def _write_manifest(
     ground_truth: Path,
     db_path: Path,
     mode_results: list[dict[str, Any]],
+    llm_health_url: str,
 ) -> Path:
     manifest = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "ground_truth": _repo_path(ground_truth),
         "db_path": _repo_path(db_path),
+        "environment": _collect_environment(llm_health_url),
         "modes": mode_results,
     }
     manifest_path = results_dir / "mode_runs.json"
@@ -501,6 +615,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Evaluation modes to run (default: baseline ontology_gated full).",
     )
     parser.add_argument("--gateway-url", default="http://localhost:8000")
+    parser.add_argument(
+        "--llm-health-url",
+        default="http://localhost:8004/health",
+        help="LLM health endpoint; only provider and model are recorded.",
+    )
     parser.add_argument("--nlu-url", default="http://localhost:8002")
     parser.add_argument("--reasoner-url", default="http://localhost:8001")
     parser.add_argument("--rag-url", default="http://localhost:8003")
@@ -559,6 +678,7 @@ def main() -> None:
         ground_truth=ground_truth,
         db_path=db_path,
         mode_results=mode_results,
+        llm_health_url=args.llm_health_url,
     )
     _write_mode_summary_tables(
         results_dir=results_dir,

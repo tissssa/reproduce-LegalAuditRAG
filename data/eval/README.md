@@ -1,6 +1,6 @@
 # Evaluation Pipeline
 
-This directory contains the HIPAA-only ground-truth dataset and outputs for the LegalAuditRAG Phase 7 evaluation pipeline.
+This directory contains a HIPAA-only ground-truth dataset and outputs for the LegalAuditRAG Phase 7 evaluation pipeline. It contains 30 queries and is distinct from the 70-query HIPAA/GDPR publication dataset in `data/eval/hipaa_gdpr_publication_eval/`.
 
 ## Ground Truth
 
@@ -74,32 +74,17 @@ The baseline skips gateway reasoner and validator enforcement. The RAG service m
 
 Each run writes `data/eval/results_<mode>.json`, a timestamped run directory under `data/eval/runs/`, and records per-query metrics in `data/eval/eval.db`.
 
-## Plotting Results
+## Publication Curves
 
-Per-run trend curves:
-
-```bash
-python scripts/plot_eval_curves.py --db-path data/eval/eval.db
-```
-
-Cross-mode Phase 7 comparison charts require at least two `results_<mode>.json` files:
+The checked-in comparison-curve generator is for the separate 70-query
+HIPAA/GDPR publication dataset. It expects the mode outputs produced by
+`scripts/run_hipaa_gdpr_eval_modes.py`:
 
 ```bash
-python scripts/plot_eval_curves.py --compare --results-dir data/eval --output-dir data/eval
+python scripts/plot_hipaa_gdpr_publication_curves.py \
+  --results-dir data/eval/hipaa_gdpr_publication_eval/results \
+  --curves-dir data/eval/hipaa_gdpr_publication_eval/curves
 ```
-
-Generated figures are written to `data/eval/figures/`:
-
-| Figure | Description |
-|---|---|
-| `latency_trend.png` | Per-query latency with rolling mean |
-| `throughput_trend.png` | Queries per second over time |
-| `cumulative_core_metrics.png` | Cumulative accuracy, hit-rate, recall@K |
-| `faithfulness_citation_trend.png` | Rolling faithfulness and citation strictness |
-| `false_allow_false_block.png` | False-allow / false-block rates |
-| `ontology_metrics.png` | Lifecycle compliance, stale leakage, jurisdiction alignment, etc. |
-| `comparison_phase7_ontology.png` | Cross-mode ontology and safety metrics |
-| `comparison_phase7_latency.png` | Cross-mode latency and throughput metrics |
 
 ## Key Metrics
 
@@ -109,5 +94,7 @@ Generated figures are written to `data/eval/figures/`:
 | `stale_leakage_rate` | Fraction of answers that cited a superseded or deprecated law |
 | `jurisdiction_alignment_rate` | Fraction of answers whose citations match the expected jurisdiction |
 | `lifecycle_compliance_rate` | Fraction of answers citing only Active laws |
-| `false_allow_rate` | Fraction of queries that should have been blocked but were allowed |
-| `false_block_rate` | Fraction of queries that should have been allowed but were blocked |
+| `false_allow_rate` | Fraction of expected-blocked queries that were allowed |
+| `false_block_rate` | Fraction of expected-allowed queries that were blocked |
+| Citation correctness | Scored only on expected-allowed queries with at least one gold citation |
+| Ontology constraint violation rate | Fraction of queries with one or more violations |
